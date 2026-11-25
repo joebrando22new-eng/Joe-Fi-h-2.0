@@ -110,19 +110,20 @@ def test_click_screen_non_windows_and_invalid_coords() -> None:
 def test_budget_policy_engine_halts_and_cusum_clamping() -> None:
     engine = BudgetPolicyEngine(
         anchor_balance=1000.0,
-        base_bet=5.0,
+        base_bet=20.0,
         target_profit=1000.0,
         max_drawdown_percent=20.0,
+        allowed_bets=(5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0),
     )
     assert engine.anchor_balance == 1000.0
     assert engine.peak_balance == 1000.0
 
-    # CUSUM multiplier clamping [0.5, 1.5]
-    d_low = engine.evaluate(1000.0, cusum_multiplier=0.1)
-    assert d_low == BudgetDecision(allow_fire=True, stake=2.5, reason="OK")
+    # CUSUM multiplier clamping [0.5, 1.5] + discrete turret bet snapping
+    d_low = engine.evaluate(1000.0, cusum_multiplier=0.1)  # clamped 0.5 -> desired 10.0 -> 10.0
+    assert d_low == BudgetDecision(allow_fire=True, stake=10.0, reason="OK")
 
-    d_high = engine.evaluate(1500.0, cusum_multiplier=4.0)
-    assert d_high == BudgetDecision(allow_fire=True, stake=7.5, reason="OK")
+    d_high = engine.evaluate(1500.0, cusum_multiplier=4.0)  # clamped 1.5 -> desired 30.0 -> 25.0
+    assert d_high == BudgetDecision(allow_fire=True, stake=25.0, reason="OK")
     assert engine.anchor_balance == 1000.0
     assert engine.peak_balance == 1500.0
 
@@ -134,7 +135,7 @@ def test_budget_policy_engine_halts_and_cusum_clamping() -> None:
     d_tp = engine.evaluate(2000.0, cusum_multiplier=1.0)
     assert d_tp == BudgetDecision(allow_fire=False, stake=0.0, reason="TARGET_PROFIT_REACHED")
 
-    # Insufficient balance when max_drawdown_percent=100.0 and balance < stake
+    # Insufficient balance when max_drawdown_percent=100.0 and balance < minimum turret step (5.0)
     low_bal_engine = BudgetPolicyEngine(
         anchor_balance=50.0,
         base_bet=5.0,

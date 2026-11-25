@@ -1,4 +1,4 @@
-"""Gold-channel glyph segmentation, 16x12 normalization, and atomic template calibration."""
+"""White-text Entries/Jackpot glyph segmentation, 16x12 normalization, and atomic template calibration."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -20,11 +20,34 @@ DIGITS: tuple[str, ...] = tuple(str(d) for d in range(10))
 
 @dataclass(frozen=True)
 class SegmentedGlyph:
-    """A single glyph segmented from a gold-channel HUD crop."""
+    """A single glyph segmented from a binary HUD text mask."""
 
     bbox: tuple[int, int, int, int]
     patch_16x12: np.ndarray
     is_decimal: bool = False
+
+
+def isolate_entries_mask(bgr_crop: np.ndarray) -> np.ndarray:
+    """Isolate bright low-saturation white text pixels (Entries, MAJOR, MINOR) in BGR."""
+    arr = np.asarray(bgr_crop)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.zeros((0, 0), dtype=bool)
+    b = arr[:, :, 0].astype(np.int16)
+    g = arr[:, :, 1].astype(np.int16)
+    r = arr[:, :, 2].astype(np.int16)
+    min_ch = np.minimum(np.minimum(r, g), b)
+    max_ch = np.maximum(np.maximum(r, g), b)
+    return (min_ch >= 185) & ((max_ch - min_ch) <= 50)
+
+
+def isolate_grand_mask(bgr_crop: np.ndarray) -> np.ndarray:
+    """Isolate bright peach/pink GRAND jackpot pill text pixels in BGR."""
+    arr = np.asarray(bgr_crop)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.zeros((0, 0), dtype=bool)
+    g = arr[:, :, 1].astype(np.int16)
+    r = arr[:, :, 2].astype(np.int16)
+    return (r >= 170) & (g >= 110)
 
 
 def isolate_gold_mask(crop_bgr: np.ndarray) -> np.ndarray:
@@ -94,13 +117,17 @@ def normalize_glyph_16x12(binary_patch: np.ndarray) -> np.ndarray:
     return canvas
 
 
-def segment_gold_glyphs(crop_bgr: np.ndarray) -> list[SegmentedGlyph]:
-    """Segment gold-channel digits by vertical projection and normalize each to 16x12."""
-    mask = isolate_gold_mask(crop_bgr)
-    if mask.size == 0 or not np.any(mask):
+def segment_glyphs(mask: np.ndarray) -> list[SegmentedGlyph]:
+    """Segment glyphs from a 2D boolean mask with tight (x1, x2, y1, y2) bounds.
+
+    Drops lower-baseline comma/period noise where
+    ``glyph_height < max_glyph_height * 0.55 and y1 > mask.shape[0] * 0.45``.
+    """
+    bool_mask = np.asarray(mask, dtype=bool)
+    if bool_mask.ndim != 2 or bool_mask.size == 0 or not np.any(bool_mask):
         return []
 
-    col_active = mask.any(axis=0)
+    col_active = bool_mask.any(axis=0)
     runs: list[tuple[int, int]] = []
     in_run = False
     start = 0
@@ -114,48 +141,45 @@ def segment_gold_glyphs(crop_bgr: np.ndarray) -> list[SegmentedGlyph]:
     if in_run:
         runs.append((start, len(col_active)))
 
-    raw_segments: list[tuple[int, int, int, int, np.ndarray]] = []
-    for x0, x1 in runs:
-        sub = mask[:, x0:x1]
+    raw_slices: list[tuple[int, int, int, int, int]] = []
+    for x1, x2 in runs:
+        sub = bool_mask[:, x1:x2]
         if int(sub.sum()) < 2:
             continue
         ys = np.flatnonzero(sub.any(axis=1))
         if ys.size == 0:
             continue
-        y0 = int(ys[0])
-        y1 = int(ys[-1]) + 1
-        raw_segments.append((x0, y0, x1, y1, mask[y0:y1, x0:x1]))
+        y1 = int(ys[0])
+        y2 = int(ys[-1]) + 1
+        glyph_height = y2 - y1
+        raw_slices.append((x1, x2, y1, y2, glyph_height))
 
-    if not raw_segments:
+    if not raw_slices:
         return []
 
-    heights = [y1 - y0 for (_, y0, _, y1, _) in raw_segments]
-    tall_heights = [h for h in heights if h >= 5]
-    med_h = float(np.median(tall_heights)) if tall_heights else float(np.median(heights))
-    band_top = min(y0 for (_, y0, _, _, _) in raw_segments)
-    band_bot = max(y1 for (_, _, _, y1, _) in raw_segments)
-    band_h = max(1, band_bot - band_top)
+    max_glyph_height = max(gh for _, _, _, _, gh in raw_slices)
+    mask_h = bool_mask.shape[0]
 
     glyphs: list[SegmentedGlyph] = []
-    for x0, y0, x1, y1, patch in raw_segments:
-        gw = x1 - x0
-        gh = y1 - y0
-        is_decimal = (
-            med_h >= 6.0
-            and gh <= 0.40 * med_h
-            and gw <= 0.45 * med_h
-            and y0 >= band_top + 0.55 * band_h
-        )
-        normalized = normalize_glyph_16x12(patch.astype(np.float32))
+    for x1, x2, y1, y2, glyph_height in raw_slices:
+        if glyph_height < max_glyph_height * 0.55 and y1 > mask_h * 0.45:
+            continue
+        patch = bool_mask[y1:y2, x1:x2].astype(np.float32)
+        normalized = normalize_glyph_16x12(patch)
         glyphs.append(
             SegmentedGlyph(
-                bbox=(x0, y0, x1, y1),
+                bbox=(x1, y1, x2, y2),
                 patch_16x12=normalized,
-                is_decimal=is_decimal,
+                is_decimal=False,
             )
         )
 
     return glyphs
+
+
+def segment_gold_glyphs(crop_bgr: np.ndarray) -> list[SegmentedGlyph]:
+    """Segment bright gold-channel digits into normalized 16x12 glyphs."""
+    return segment_glyphs(isolate_gold_mask(crop_bgr))
 
 
 def normalized_cross_correlation(a: np.ndarray, b: np.ndarray) -> float:
@@ -193,11 +217,13 @@ class DigitTemplateCalibrator:
         self,
         path: str | Path = "telemetry/templates/session_templates.json",
         max_per_digit: int = MAX_TEMPLATES_PER_DIGIT,
+        mask_fn: Callable[[np.ndarray], np.ndarray] = isolate_entries_mask,
     ) -> None:
         if max_per_digit < 1:
             raise ValueError(f"max_per_digit must be >= 1, got {max_per_digit!r}")
         self.path: Path = Path(path)
         self.max_per_digit: int = int(max_per_digit)
+        self._mask_fn: Callable[[np.ndarray], np.ndarray] = mask_fn
         self._templates: dict[str, list[np.ndarray]] = {d: [] for d in DIGITS}
         self._load_existing()
 
@@ -278,18 +304,28 @@ class DigitTemplateCalibrator:
 
         return self.path
 
-    def add_confirmed_crop(self, crop_bgr: np.ndarray, truth_digits: str) -> int:
-        """Segment a verified gold-channel crop, store up to 12 templates/digit, and persist atomically."""
-        cleaned = str(truth_digits).strip()
+    def add_confirmed_crop(
+        self,
+        crop_bgr: np.ndarray,
+        truth_digits: str,
+        *,
+        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    ) -> int:
+        """Segment a verified HUD crop using isolate_entries_mask by default and persist atomically."""
+        raw_truth = str(truth_digits).strip()
+        if "." in raw_truth:
+            raise ValueError(
+                f"truth_digits cannot contain decimals, got {truth_digits!r}"
+            )
+        cleaned = raw_truth.replace(",", "")
         if not cleaned or any(ch not in DIGITS for ch in cleaned):
             raise ValueError(
-                f"truth_digits must contain only ASCII digits 0-9 (no decimals), got {truth_digits!r}"
+                f"truth_digits must contain only ASCII digits 0-9 (optional commas, no decimals), "
+                f"got {truth_digits!r}"
             )
 
-        glyphs = segment_gold_glyphs(crop_bgr)
-        if any(g.is_decimal for g in glyphs):
-            raise ValueError("Decimal glyph detected in crop; cannot calibrate decimal crops")
-
+        active_mask_fn = mask_fn or self._mask_fn
+        glyphs = segment_glyphs(active_mask_fn(crop_bgr))
         if len(glyphs) != len(cleaned):
             raise ValueError(
                 f"Segmented glyph count ({len(glyphs)}) does not match "

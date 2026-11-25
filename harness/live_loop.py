@@ -256,13 +256,13 @@ class ContinuousSessionRunner:
         tuple[int, int, int, int],
         tuple[int, int, int, int],
     ]:
-        default_turret, default_bal, default_jp = WindowHooker.seat_geometry(
+        default_turret, default_bal, default_jp, default_safe_pf = WindowHooker.seat_geometry(
             self.window_rect, self.boxes.seat_index
         )
         turret = self.boxes.turret_origin or default_turret
         balance_roi = self.boxes.balance_roi or default_bal
         jackpot_roi = self.boxes.jackpot_roi or default_jp
-        playfield_roi = self.boxes.playfield_roi or self.window_rect
+        playfield_roi = self.boxes.playfield_roi or default_safe_pf
         return turret, balance_roi, jackpot_roi, playfield_roi
 
     @staticmethod
@@ -355,6 +355,7 @@ class ContinuousSessionRunner:
             base_bet=self.base_bet,
             target_profit=self.target_profit,
             max_drawdown_percent=self.max_drawdown_percent,
+            allowed_bets=self.profile.allowed_bets,
         )
 
         turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois()

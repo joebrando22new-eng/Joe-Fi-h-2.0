@@ -23,6 +23,10 @@ TIER1_SAFETY_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Raw Entries turret steps (25 unlocks Jackpot x2; 50 unlocks Grand).
+DEFAULT_ALLOWED_BETS: tuple[float, ...] = (5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0)
+
+
 @dataclass(frozen=True)
 class GameProfile:
     """Metadata and default parameters for a supported fish-table game."""
@@ -34,8 +38,9 @@ class GameProfile:
     default_bet: float
     window_title_hints: tuple[str, ...]
     table_id: int = 1
-    min_bet: float = 0.01
+    min_bet: float = 5.0
     max_bet: float = 100.0
+    allowed_bets: tuple[float, ...] = DEFAULT_ALLOWED_BETS
 
 
 PLATFORM_PROFILES: dict[str, list[GameProfile]] = {

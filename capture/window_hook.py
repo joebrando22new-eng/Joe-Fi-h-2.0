@@ -229,10 +229,10 @@ class WindowHooker:
     def seat_geometry(
         window_rect: Rect,
         seat_index: int,
-    ) -> tuple[Point, Rect, Rect]:
-        """Compute default (turret_origin, default_balance_roi, default_jackpot_roi).
+    ) -> tuple[Point, Rect, Rect, Rect]:
+        """Compute (turret_origin, entries_roi, major_jackpot_roi, safe_playfield_roi).
 
-        Seats 1-4 map to:
+        Ratios are calibrated against the live 1360x767 Chrome Web Golden Toad layout:
           1: Bottom-Left
           2: Bottom-Right
           3: Top-Left
@@ -257,19 +257,20 @@ class WindowHooker:
             y2 = max(y1 + 1, int(round(top + fy2 * height)))
             return (x1, y1, x2, y2)
 
-        default_jackpot_roi = _roi(0.36, 0.01, 0.64, 0.09)
+        major_jackpot_roi = _roi(0.340, 0.062, 0.406, 0.092)
+        safe_playfield_roi = _roi(0.030, 0.115, 0.970, 0.780)
 
-        if seat_index == 1:  # Bottom-Left
-            turret_origin = _px(0.25, 0.92)
-            default_balance_roi = _roi(0.03, 0.90, 0.20, 0.98)
+        if seat_index == 1:  # Bottom-Left (strictly above Total Win)
+            turret_origin = _px(0.250, 0.885)
+            entries_roi = _roi(0.040, 0.818, 0.123, 0.855)
         elif seat_index == 2:  # Bottom-Right
-            turret_origin = _px(0.75, 0.92)
-            default_balance_roi = _roi(0.80, 0.90, 0.97, 0.98)
+            turret_origin = _px(0.750, 0.885)
+            entries_roi = _roi(0.877, 0.818, 0.960, 0.855)
         elif seat_index == 3:  # Top-Left
-            turret_origin = _px(0.25, 0.08)
-            default_balance_roi = _roi(0.03, 0.02, 0.20, 0.10)
+            turret_origin = _px(0.250, 0.115)
+            entries_roi = _roi(0.040, 0.025, 0.123, 0.062)
         else:  # seat_index == 4, Top-Right
-            turret_origin = _px(0.75, 0.08)
-            default_balance_roi = _roi(0.80, 0.02, 0.97, 0.10)
+            turret_origin = _px(0.750, 0.115)
+            entries_roi = _roi(0.877, 0.025, 0.960, 0.062)
 
-        return turret_origin, default_balance_roi, default_jackpot_roi
+        return turret_origin, entries_roi, major_jackpot_roi, safe_playfield_roi

@@ -161,17 +161,20 @@ def test_window_hooker_filters_prioritizes_and_cycles() -> None:
 
 
 def test_seat_geometry_for_all_four_seats() -> None:
-    win_rect = (100, 50, 1380, 770)  # 1280x720 window
+    win_rect = (0, 0, 1360, 767)  # Live Chrome Web Golden Toad layout
     cx = (win_rect[0] + win_rect[2]) // 2
     cy = (win_rect[1] + win_rect[3]) // 2
 
     jackpots: set[tuple[int, int, int, int]] = set()
+    playfields: set[tuple[int, int, int, int]] = set()
     for seat in (1, 2, 3, 4):
-        turret, bal_roi, jp_roi = WindowHooker.seat_geometry(win_rect, seat)
+        turret, entries_roi, jp_roi, safe_pf = WindowHooker.seat_geometry(win_rect, seat)
         tx, ty = turret
-        bx1, by1, bx2, by2 = bal_roi
+        bx1, by1, bx2, by2 = entries_roi
         jx1, jy1, jx2, jy2 = jp_roi
+        px1, py1, px2, py2 = safe_pf
         jackpots.add(jp_roi)
+        playfields.add(safe_pf)
 
         # All coordinates must stay inside window_rect
         assert win_rect[0] <= tx <= win_rect[2]
@@ -180,23 +183,28 @@ def test_seat_geometry_for_all_four_seats() -> None:
         assert win_rect[1] <= by1 < by2 <= win_rect[3]
         assert win_rect[0] <= jx1 < jx2 <= win_rect[2]
         assert win_rect[1] <= jy1 < jy2 <= win_rect[3]
+        assert win_rect[0] <= px1 < px2 <= win_rect[2]
+        assert win_rect[1] <= py1 < py2 <= win_rect[3]
+
+        # Safe playfield excludes top jackpot bar and bottom HUD pills
+        assert jy2 < py1
 
         # Quadrant checks
         if seat == 1:  # Bottom-Left
             assert tx < cx and ty > cy
-            assert bx2 < cx and by1 > cy
+            assert bx2 < cx and by1 > py2
         elif seat == 2:  # Bottom-Right
             assert tx > cx and ty > cy
-            assert bx1 > cx and by1 > cy
+            assert bx1 > cx and by1 > py2
         elif seat == 3:  # Top-Left
             assert tx < cx and ty < cy
-            assert bx2 < cx and by2 < cy
+            assert bx2 < cx and by2 < py1
         elif seat == 4:  # Top-Right
             assert tx > cx and ty < cy
-            assert bx1 > cx and by2 < cy
+            assert bx1 > cx and by2 < py1
 
-    # Jackpot ROI is shared top-center across all 4 seats
     assert len(jackpots) == 1
+    assert len(playfields) == 1
 
     with pytest.raises(ValueError):
         WindowHooker.seat_geometry(win_rect, 0)

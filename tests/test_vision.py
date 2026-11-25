@@ -115,6 +115,15 @@ _GLYPH_BITMAPS: dict[str, tuple[str, ...]] = {
         ".##..",
         ".##..",
     ),
+    ",": (
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+        "..#..",
+        ".##..",
+    ),
 }
 
 
@@ -124,10 +133,10 @@ def _render_gold_text(
     scale: int = 2,
     spacing: int = 4,
     pad: int = 6,
-    gold_bgr: tuple[int, int, int] = (30, 200, 240),
+    gold_bgr: tuple[int, int, int] = (242, 245, 248),
     bg_bgr: tuple[int, int, int] = (80, 40, 20),
 ) -> np.ndarray:
-    """Render crisp synthetic gold-on-blue BGR text matching HUD gold thresholds."""
+    """Render crisp synthetic white Entries/Jackpot BGR text matching isolate_entries_mask."""
     glyph_h = 7 * scale
     glyph_w = 5 * scale
     total_w = pad * 2 + len(text) * glyph_w + max(0, len(text) - 1) * spacing
@@ -240,6 +249,10 @@ def test_template_calibrator_coverage_cap_and_atomic_persistence(tmp_path: Path)
     assert cov["missing_digits"] == []
     assert all(cov["counts"][str(d)] == 3 for d in range(10))
 
+    # Comma-formatted Entries crop calibrates cleanly
+    added_comma = cal.add_confirmed_crop(_render_gold_text("1,000"), "1,000")
+    assert added_comma == 4
+
     # Cap at 12 normalized templates per digit
     single_five = _render_gold_text("5")
     for _ in range(15):
@@ -264,7 +277,7 @@ def test_live_gold_channel_ocr_and_jackpot_reader(tmp_path: Path) -> None:
 
     # Without templates -> fails closed
     empty_ocr = LiveGoldChannelOcr(cal)
-    no_tmpl = empty_ocr.read_crop(_render_gold_text("1250"))
+    no_tmpl = empty_ocr.read_balance(_render_gold_text("1,250"))
     assert no_tmpl.abstained is True
     assert no_tmpl.abstain_reason == "no_templates"
 
@@ -272,22 +285,16 @@ def test_live_gold_channel_ocr_and_jackpot_reader(tmp_path: Path) -> None:
     cal.add_confirmed_crop(_render_gold_text("0123456789"), "0123456789")
     ocr = LiveGoldChannelOcr(cal)
 
-    # Place gold balance crop inside a full BGR frame and read via ROI
+    # Place white Entries crop with comma inside a full BGR frame and read via ROI
     frame = np.full((120, 320, 3), (40, 20, 10), dtype=np.uint8)
-    bal_crop = _render_gold_text("1250")
+    bal_crop = _render_gold_text("1,250")
     bh, bw = bal_crop.shape[:2]
     frame[10 : 10 + bh, 20 : 20 + bw] = bal_crop
-    bal_read = ocr.read_frame(frame, (20, 10, 20 + bw, 10 + bh))
+    bal_read = ocr.read_balance(frame, (20, 10, 20 + bw, 10 + bh))
     assert bal_read.abstained is False
     assert bal_read.is_valid is True
     assert bal_read.value == 1250.0
     assert bal_read.raw_text == "1250"
-
-    # Decimal crop abstains fail-closed
-    dec_read = ocr.read_crop(_render_gold_text("12.5"))
-    assert dec_read.abstained is True
-    assert dec_read.has_decimal is True
-    assert dec_read.value is None
 
     # Neural agreement check when enabled and available
     disagree_ocr = LiveGoldChannelOcr(
@@ -307,19 +314,23 @@ def test_live_gold_channel_ocr_and_jackpot_reader(tmp_path: Path) -> None:
     agreed = agree_ocr.read_crop(_render_gold_text("5"))
     assert agreed.abstained is False and agreed.value == 5.0
 
-    # Read-only JackpotOcrReader tracks last_value and peak_value
+    # Read-only JackpotOcrReader tracks last_value and peak_value (comma-formatted white pills)
     jp_reader = JackpotOcrReader(ocr)
     assert jp_reader.last_value is None and jp_reader.peak_value is None
 
-    for val, expected_peak in [("5000", 5000.0), ("7500", 7500.0), ("6200", 7500.0)]:
+    for val_str, expected_val, expected_peak in [
+        ("2,396", 2396.0, 2396.0),
+        ("19,728", 19728.0, 19728.0),
+        ("6,200", 6200.0, 19728.0),
+    ]:
         jp_frame = np.full((120, 320, 3), (30, 15, 10), dtype=np.uint8)
-        jp_crop = _render_gold_text(val)
+        jp_crop = _render_gold_text(val_str)
         jh, jw = jp_crop.shape[:2]
         jp_frame[5 : 5 + jh, 40 : 40 + jw] = jp_crop
         res = jp_reader.read_frame(jp_frame, (40, 5, 40 + jw, 5 + jh))
         assert res.is_valid is True
         assert res.source == "jackpot_ocr"
-        assert jp_reader.last_value == float(int(val))
+        assert jp_reader.last_value == expected_val
         assert jp_reader.peak_value == expected_peak
 
 

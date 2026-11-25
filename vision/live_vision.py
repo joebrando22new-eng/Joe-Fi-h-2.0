@@ -1,11 +1,11 @@
-"""Live gold-channel balance/jackpot OCR and downsampled playfield motion target tracker."""
+"""Live white-text Entries/Jackpot OCR and downsampled playfield motion target tracker."""
 
 from __future__ import annotations
 
 from collections import deque
 import math
 import time
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -15,8 +15,11 @@ from vision.neural_onnx import OnnxDigitClassifier
 from vision.template_calibrator import (
     DIGITS,
     DigitTemplateCalibrator,
+    isolate_entries_mask,
+    isolate_gold_mask,
+    isolate_grand_mask,
     normalized_cross_correlation,
-    segment_gold_glyphs,
+    segment_glyphs,
 )
 
 
@@ -44,7 +47,7 @@ def _crop_bgr(frame_bgr: np.ndarray, roi: Rect | None) -> tuple[np.ndarray, int,
 
 
 class LiveGoldChannelOcr:
-    """Gold-channel NCC digit OCR with optional ONNX agreement and fail-closed verification."""
+    """NCC digit OCR defaulting to bright white Entries/Jackpot masking with optional ONNX check."""
 
     def __init__(
         self,
@@ -52,6 +55,7 @@ class LiveGoldChannelOcr:
         balance_reader: VerifiedBalanceReader | None = None,
         onnx_classifier: OnnxDigitClassifier | None = None,
         neural_enabled: bool = False,
+        mask_fn: Callable[[np.ndarray], np.ndarray] = isolate_entries_mask,
     ) -> None:
         self._calibrator: DigitTemplateCalibrator | None = (
             templates if isinstance(templates, DigitTemplateCalibrator) else None
@@ -66,6 +70,7 @@ class LiveGoldChannelOcr:
         self.balance_reader: VerifiedBalanceReader = balance_reader or VerifiedBalanceReader()
         self.onnx_classifier: OnnxDigitClassifier | None = onnx_classifier
         self.neural_enabled: bool = bool(neural_enabled)
+        self._mask_fn: Callable[[np.ndarray], np.ndarray] = mask_fn
 
     def _active_templates(self) -> dict[str, list[np.ndarray]]:
         if self._calibrator is not None:
@@ -92,22 +97,16 @@ class LiveGoldChannelOcr:
         self,
         crop_bgr: np.ndarray,
         *,
+        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
         timestamp: float | None = None,
         source: str = "ocr",
     ) -> BalanceRead:
-        """Read digits from an already-cropped gold-channel BGR image."""
+        """Read digits from an already-cropped BGR image using isolate_entries_mask by default."""
         ts = time.monotonic() if timestamp is None else float(timestamp)
-        glyphs = segment_gold_glyphs(crop_bgr)
+        active_mask_fn = mask_fn or self._mask_fn
+        glyphs = segment_glyphs(active_mask_fn(crop_bgr))
         if not glyphs:
             return self.balance_reader.evaluate_digits([], timestamp=ts, source=source)
-
-        # Fail closed immediately if any decimal dot was segmented.
-        if any(g.is_decimal for g in glyphs):
-            return self.balance_reader.evaluate_digits(
-                [DigitScore(".", 1.0, 0.0)],
-                timestamp=ts,
-                source=source,
-            )
 
         template_bank = self._active_templates()
         populated_digits = [d for d in DIGITS if template_bank.get(d)]
@@ -176,25 +175,34 @@ class LiveGoldChannelOcr:
         frame_bgr: np.ndarray,
         balance_roi: Rect,
         *,
+        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
         timestamp: float | None = None,
         source: str = "ocr",
     ) -> BalanceRead:
         """Crop ``balance_roi`` from a BGR frame and return a verified ``BalanceRead``."""
         crop, _, _ = _crop_bgr(frame_bgr, balance_roi)
-        return self.read_crop(crop, timestamp=timestamp, source=source)
+        return self.read_crop(crop, mask_fn=mask_fn, timestamp=timestamp, source=source)
 
-    def read(
+    def read_balance(
         self,
         frame_bgr: np.ndarray,
-        roi: Rect | None = None,
+        balance_roi: Rect | None = None,
         *,
+        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
         timestamp: float | None = None,
         source: str = "ocr",
     ) -> BalanceRead:
-        """Read from either a full BGR frame + ROI or a pre-cropped BGR image."""
-        if roi is None:
-            return self.read_crop(frame_bgr, timestamp=timestamp, source=source)
-        return self.read_frame(frame_bgr, roi, timestamp=timestamp, source=source)
+        """Read Entries balance from a frame+ROI or pre-cropped BGR image using isolate_entries_mask."""
+        active_mask_fn = mask_fn or self._mask_fn
+        if balance_roi is None:
+            return self.read_crop(
+                frame_bgr, mask_fn=active_mask_fn, timestamp=timestamp, source=source
+            )
+        return self.read_frame(
+            frame_bgr, balance_roi, mask_fn=active_mask_fn, timestamp=timestamp, source=source
+        )
+
+    read = read_balance
 
 
 class JackpotOcrReader:

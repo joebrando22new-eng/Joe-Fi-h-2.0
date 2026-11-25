@@ -13,15 +13,15 @@ from policy.rl_policy import RlPolicyWrapper, RlRecommendation
 
 def test_page_hinkley_cusum_batch_smoothing_and_phases() -> None:
     cusum = PageHinkleyCusum(
-        h=0.10,
-        drift_slack=0.05,
-        min_samples=30,
-        batch_window=10,
+        h=0.25,
+        drift_slack=0.08,
+        min_samples=40,
+        batch_window=20,
         expected_rtp=0.94,
     )
 
-    # 30 neutral updates + 1 miss (0.0) MUST stay NEUTRAL (no single-miss thrashing)
-    for _ in range(30):
+    # 40 neutral updates + 1 miss (0.0) MUST stay NEUTRAL (no single-miss thrashing)
+    for _ in range(40):
         cusum.update(0.94)
     assert cusum.phase == "NEUTRAL"
     assert cusum.multiplier == 1.0
@@ -30,22 +30,24 @@ def test_page_hinkley_cusum_batch_smoothing_and_phases() -> None:
     assert cusum.phase == "NEUTRAL"
     assert 0.5 <= cusum.multiplier <= 1.5
 
-    # 15 high-return updates (2.2) MUST flip to HOT
-    for _ in range(15):
+    # Sustained high-return updates (2.2) MUST flip to HOT
+    for _ in range(25):
         cusum.update(2.2)
     assert cusum.phase == "HOT"
     assert 1.0 < cusum.multiplier <= 1.5
 
-    # Extreme outlier values are clamped to [0.0, 5.0]
+    # High-multiplier boss hits are NOT truncated at 5.0 (preserves unbiased E[batch_mean])
     cusum.reset()
-    for _ in range(30):
-        cusum.update(0.94)
-    cusum.update(999.0)  # clamped to 5.0 -> batch mean = (9*0.94 + 5.0)/10 = 1.346
-    assert cusum.batch_mean <= 5.0
+    for _ in range(19):
+        cusum.update(0.0)
+    cusum.update(18.8)
+    assert abs(cusum.batch_mean - 0.94) < 1e-6
 
     # Sustained cold returns flip cleanly to COLD with multiplier in [0.5, 1.0)
     cusum.reset()
-    for _ in range(35):
+    for _ in range(40):
+        cusum.update(0.94)
+    for _ in range(30):
         cusum.update(0.0)
     assert cusum.phase == "COLD"
     assert 0.5 <= cusum.multiplier < 1.0

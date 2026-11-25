@@ -237,22 +237,30 @@ def test_app_gui_layout_drag_hook_seat_settings_and_close(tmp_path: Path) -> Non
         assert app.root.winfo_x() == start_x + 75
         assert app.root.winfo_y() == start_y + 45
 
-        # Test HOOK / CYCLE with synthetic window list
+        # Raw Entries UI defaults
+        assert app.bankroll_var.get() == "1000"
+        assert app.goal_var.get() == "2000"
+
+        # Test HOOK / CYCLE with synthetic 1360x767 window list
         app.window_hooker._enumerator = lambda: [
-            HookedWindow(101, "VBlink - Dragon Fury", (0, 0, 1280, 720)),
+            HookedWindow(101, "VBlink - Dragon Fury", (0, 0, 1360, 767)),
             HookedWindow(102, "Golden Dragon Client", (50, 50, 1050, 650)),
         ]
-        hooked1 = app.on_hook_cycle_clicked()
-        hooked2 = app.on_hook_cycle_clicked()
+        hooked1 = app._cycle_hook()
         assert hooked1 is not None and hooked1.hwnd == 101
+        assert app.boxes.playfield_roi == (41, 88, 1319, 598)
+        hooked2 = app._cycle_hook()
         assert hooked2 is not None and hooked2.hwnd == 102
 
-        # Test SEAT #1 -> #2 -> #3 -> #4 -> #1 cycling
+        # Test SEAT #1 -> #2 -> #3 -> #4 -> #1 cycling stores HUD-free safe_playfield_roi
         assert app.boxes.seat_index == 1
-        assert app.on_seat_cycle_clicked() == 2
-        assert app.on_seat_cycle_clicked() == 3
-        assert app.on_seat_cycle_clicked() == 4
-        assert app.on_seat_cycle_clicked() == 1
+        assert app._cycle_seat() == 2
+        assert app.boxes.playfield_roi is not None
+        assert app.boxes.balance_roi is not None
+        assert app.boxes.balance_roi[1] > app.boxes.playfield_roi[3]
+        assert app._cycle_seat() == 3
+        assert app._cycle_seat() == 4
+        assert app._cycle_seat() == 1
 
         # Test SETTINGS modal opens and closes cleanly
         dlg = app.open_settings_modal()

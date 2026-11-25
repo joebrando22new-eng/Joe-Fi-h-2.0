@@ -638,7 +638,7 @@ class JoeFishApp:
         prof = self.get_selected_profile()
         self._set_status_message(f"Selected: {prof.name} ({prof.room_name})")
 
-    def on_hook_cycle_clicked(self) -> HookedWindow | None:
+    def _cycle_hook(self) -> HookedWindow | None:
         """Hook and cycle candidate target windows prioritized by platform hints."""
         profile = self.get_selected_profile()
         win = self.window_hooker.cycle_hook(hints=profile.window_title_hints)
@@ -647,29 +647,35 @@ class JoeFishApp:
             self._set_status_message("No visible non-JoeFish windows (>=320x200) found.")
             return None
 
-        turret, bal_roi, jp_roi = WindowHooker.seat_geometry(win.rect, self.boxes.seat_index)
+        turret, entries_roi, major_jp_roi, safe_playfield_roi = WindowHooker.seat_geometry(
+            win.rect, self.boxes.seat_index
+        )
         self.boxes = SavedBoxes(
             seat_index=self.boxes.seat_index,
-            balance_roi=self.boxes.balance_roi or bal_roi,
-            jackpot_roi=self.boxes.jackpot_roi or jp_roi,
+            balance_roi=entries_roi,
+            jackpot_roi=major_jp_roi,
             turret_origin=turret,
-            playfield_roi=self.boxes.playfield_roi or win.rect,
+            playfield_roi=safe_playfield_roi,
         )
         self.box_store.save(self.boxes)
         self._set_status_message(f"Hooked: {win.title} ({win.width}x{win.height})")
         return win
 
-    def on_seat_cycle_clicked(self) -> int:
-        """Cycle Seat #1 -> #2 -> #3 -> #4 and update default turret/ROI anchors."""
+    on_hook_cycle_clicked = _cycle_hook
+
+    def _cycle_seat(self) -> int:
+        """Cycle Seat #1 -> #2 -> #3 -> #4 and update turret/Entries/Jackpot/safe playfield ROIs."""
         next_seat = (self.boxes.seat_index % 4) + 1
-        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
-        turret, bal_roi, jp_roi = WindowHooker.seat_geometry(win_rect, next_seat)
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
+        turret, entries_roi, major_jp_roi, safe_playfield_roi = WindowHooker.seat_geometry(
+            win_rect, next_seat
+        )
         self.boxes = SavedBoxes(
             seat_index=next_seat,
-            balance_roi=bal_roi,
-            jackpot_roi=jp_roi,
+            balance_roi=entries_roi,
+            jackpot_roi=major_jp_roi,
             turret_origin=turret,
-            playfield_roi=self.boxes.playfield_roi or win_rect,
+            playfield_roi=safe_playfield_roi,
         )
         self.box_store.save(self.boxes)
         self.seat_btn.configure(text=self._seat_button_text())
@@ -677,6 +683,8 @@ class JoeFishApp:
             f"Seat #{next_seat} ({SEAT_LABELS[next_seat]}) turret={turret}"
         )
         return next_seat
+
+    on_seat_cycle_clicked = _cycle_seat
 
     # ---- Settings Modal Popup ----
 
@@ -886,9 +894,9 @@ class JoeFishApp:
         RoiDragOverlay(parent, label, _on_picked)
 
     def calibrate_digits_once(self, truth_digits: str) -> str:
-        """Capture current balance ROI and add confirmed digit templates atomically."""
-        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
-        _, default_bal, _ = WindowHooker.seat_geometry(win_rect, self.boxes.seat_index)
+        """Capture current Entries ROI and add confirmed digit templates atomically."""
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
+        _, default_bal, _, _ = WindowHooker.seat_geometry(win_rect, self.boxes.seat_index)
         bal_roi = self.boxes.balance_roi or default_bal
         capturer = FrameCapturer(use_dxgi=self.dxgi_var.get())
         try:
@@ -912,7 +920,7 @@ class JoeFishApp:
 
     def _parse_float(self, raw: str, fallback: float) -> float:
         try:
-            val = float(raw.strip())
+            val = float(raw.strip().replace(",", ""))
             return val if val > 0.0 else fallback
         except (TypeError, ValueError):
             return fallback
@@ -930,7 +938,7 @@ class JoeFishApp:
         goal = self._parse_float(self.goal_var.get(), anchor + self.config.target_profit)
         max_dd = min(100.0, max(1.0, self._parse_float(self.max_drawdown_var.get(), 100.0)))
         profile = self.get_selected_profile()
-        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
 
         self.runner = ContinuousSessionRunner(
             anchor_balance=anchor,
