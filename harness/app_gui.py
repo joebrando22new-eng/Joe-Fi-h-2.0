@@ -1,0 +1,1065 @@
+"""Compact borderless always-on-top Tkinter control bar for JoeFish 2.0."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+import sys
+import tkinter as tk
+from tkinter import ttk
+from typing import Callable
+
+from capture.dxgi import FrameCapturer
+from capture.window_hook import HookedWindow, WindowHooker
+from config.profiles import GameProfile, PLATFORM_PROFILES, load_learned_params
+from harness.hotkey_guard import HotkeyEmergencyGuard
+from harness.live_loop import ContinuousSessionRunner, LiveStatusSnapshot
+from harness.types import JoeFishConfig, SessionState
+from safety.provenance import load_and_verify_config
+from safety.session_fsm import JoeFishSessionFsm
+from vision.box_store import PersistedBoxStore, SavedBoxes
+from vision.template_calibrator import DigitTemplateCalibrator
+
+
+OUTER_BORDER_BLUE = "#2b4cc4"
+BG_DARK = "#0d1117"
+BG_PANEL = "#161b22"
+BG_TERMINAL = "#090d14"
+BG_BTN = "#1f2937"
+BG_BTN_HOVER = "#2d3b4e"
+FG_PRIMARY = "#f1f5f9"
+FG_MUTED = "#94a3b8"
+FG_ACCENT = "#60a5fa"
+GREEN_START = "#16a34a"
+GREEN_START_ACTIVE = "#22c55e"
+RED_STOP = "#dc2626"
+RED_STOP_ACTIVE = "#ef4444"
+
+SEAT_LABELS: dict[int, str] = {
+    1: "B-Left",
+    2: "B-Right",
+    3: "T-Left",
+    4: "T-Right",
+}
+
+
+def enable_windows_dpi_awareness() -> None:
+    """Enable per-monitor DPI awareness on Windows BEFORE creating any Tkinter window."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            pass
+
+
+def resolve_config_path(rel_path: str | Path = "config/joefish_v2.json") -> Path:
+    """Resolve config/joefish_v2.json locally, via sys._MEIPASS when frozen, or from repo root."""
+    candidate = Path(rel_path)
+    if candidate.is_file() or candidate.is_absolute():
+        return candidate
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / candidate
+        if bundled.is_file():
+            return bundled
+    repo_root = Path(__file__).resolve().parent.parent
+    repo_candidate = repo_root / candidate
+    if repo_candidate.is_file():
+        return repo_candidate
+    return candidate
+
+
+class RoiDragOverlay(tk.Toplevel):
+    """Fullscreen translucent drag-overlay capturing 1:1 physical screen coordinates."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        label: str,
+        on_selected: Callable[[tuple[int, int, int, int]], None],
+    ) -> None:
+        super().__init__(parent)
+        self._on_selected = on_selected
+        self._start_x: int = 0
+        self._start_y: int = 0
+        self._rect_id: int | None = None
+
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.30)
+        except tk.TclError:
+            pass
+
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.geometry(f"{sw}x{sh}+0+0")
+        self.configure(bg="#0a1224")
+
+        self._canvas = tk.Canvas(
+            self,
+            bg="#0a1224",
+            highlightthickness=0,
+            cursor="crosshair",
+        )
+        self._canvas.pack(fill=tk.BOTH, expand=True)
+        self._canvas.create_text(
+            sw // 2,
+            36,
+            text=f"Drag to select {label} ROI  (Release to save, Esc to cancel)",
+            fill="#facc15",
+            font=("TkDefaultFont", 14, "bold"),
+        )
+
+        self._canvas.bind("<ButtonPress-1>", self._on_press)
+        self._canvas.bind("<B1-Motion>", self._on_drag)
+        self._canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.focus_force()
+
+    def _on_press(self, event: tk.Event[tk.Canvas]) -> None:
+        self._start_x = int(event.x_root)
+        self._start_y = int(event.y_root)
+        if self._rect_id is not None:
+            self._canvas.delete(self._rect_id)
+        self._rect_id = self._canvas.create_rectangle(
+            event.x,
+            event.y,
+            event.x,
+            event.y,
+            outline="#38bdf8",
+            width=2,
+            fill="#1d4ed8",
+            stipple="gray25",
+        )
+
+    def _on_drag(self, event: tk.Event[tk.Canvas]) -> None:
+        if self._rect_id is not None:
+            x0 = self._start_x - self.winfo_rootx()
+            y0 = self._start_y - self.winfo_rooty()
+            self._canvas.coords(self._rect_id, x0, y0, event.x, event.y)
+
+    def _on_release(self, event: tk.Event[tk.Canvas]) -> None:
+        end_x = int(event.x_root)
+        end_y = int(event.y_root)
+        x1, x2 = sorted((self._start_x, end_x))
+        y1, y2 = sorted((self._start_y, end_y))
+        self.destroy()
+        if (x2 - x1) >= 8 and (y2 - y1) >= 8:
+            self._on_selected((x1, y1, x2, y2))
+
+
+class JoeFishApp:
+    """Compact draggable dark floating control window wired to the JoeFish 2.0 runtime."""
+
+    WINDOW_WIDTH = 780
+    WINDOW_HEIGHT = 296
+
+    def __init__(
+        self,
+        *,
+        config_path: str | Path = "config/joefish_v2.json",
+        boxes_path: str | Path = "config/boxes.json",
+        templates_path: str | Path = "telemetry/templates/session_templates.json",
+        root: tk.Tk | None = None,
+    ) -> None:
+        enable_windows_dpi_awareness()
+
+        self.config_path: Path = resolve_config_path(config_path)
+        self.config: JoeFishConfig = load_and_verify_config(self.config_path)
+        self.learned_generation, _ = load_learned_params()
+
+        self.box_store: PersistedBoxStore = PersistedBoxStore(boxes_path)
+        self.boxes: SavedBoxes = self.box_store.load()
+        self.calibrator: DigitTemplateCalibrator = DigitTemplateCalibrator(templates_path)
+        self.window_hooker: WindowHooker = WindowHooker()
+        self.hooked_window: HookedWindow | None = None
+
+        self.fsm: JoeFishSessionFsm = JoeFishSessionFsm()
+        self.runner: ContinuousSessionRunner | None = None
+        self._closed: bool = False
+        self._maximized: bool = False
+        self._normal_geometry: str = f"{self.WINDOW_WIDTH}x{self.WINDOW_HEIGHT}+80+80"
+        self._drag_offset_x: int = 0
+        self._drag_offset_y: int = 0
+        self._settings_dialog: tk.Toplevel | None = None
+
+        self.root: tk.Tk = root if root is not None else tk.Tk()
+        self.root.title("JOE FISH 2.0")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg=OUTER_BORDER_BLUE)
+        self.root.geometry(self._normal_geometry)
+
+        # Runtime settings vars
+        self.bankroll_var = tk.StringVar(value="1000")
+        self.goal_var = tk.StringVar(value=str(int(1000 + self.config.target_profit)))
+        self.platform_var = tk.StringVar(value="VBlink")
+        self.profile_var = tk.StringVar(value="")
+
+        self.max_drawdown_var = tk.StringVar(value=f"{self.config.max_drawdown_percent:.1f}")
+        self.dxgi_var = tk.BooleanVar(value=self.config.dxgi_gpu_capture_enabled)
+        self.jackpot_var = tk.BooleanVar(value=self.config.jackpot_ocr_enabled)
+        self.auto_sync_var = tk.BooleanVar(value=self.config.auto_sync_balance)
+        self.neural_var = tk.BooleanVar(value=self.config.neural_classifier_enabled)
+        self.rl_var = tk.BooleanVar(value=self.config.enable_rl_policy)
+        self.dry_run_var = tk.BooleanVar(value=False)
+        self.auto_tune_var = tk.BooleanVar(value=False)
+
+        self._latest_snapshot = LiveStatusSnapshot(
+            state=self.fsm.state.value,
+            backend="dxgi" if (sys.platform == "win32" and self.dxgi_var.get()) else "mss",
+            param_generation=self.learned_generation,
+            anchor_balance=1000.0,
+            current_balance=1000.0,
+            goal_balance=1000.0 + self.config.target_profit,
+            stake=self.config.base_bet,
+            seat_index=self.boxes.seat_index,
+            status_message="Ready. Hook a window or press START (F8).",
+        )
+
+        self._configure_ttk_theme()
+        self._build_ui()
+        self._populate_profiles_for_platform(self.platform_var.get())
+        self._refresh_info_panel()
+
+        # Hotkey guard (Win32 GetAsyncKeyState) + local Tk bindings
+        self.hotkey_guard = HotkeyEmergencyGuard(
+            self.fsm,
+            on_start=lambda: self.root.after(0, self.on_start_clicked),
+            on_disarm=lambda: self.root.after(0, lambda: self.on_stop_clicked(is_estop=False)),
+            on_estop=lambda: self.root.after(0, lambda: self.on_stop_clicked(is_estop=True)),
+        )
+        self.hotkey_guard.start()
+
+        self.root.bind("<Escape>", lambda _e: self.on_stop_clicked(is_estop=True))
+        self.root.bind("<F8>", lambda _e: self.on_start_clicked())
+        self.root.bind("<F9>", lambda _e: self.on_stop_clicked(is_estop=False))
+        self.root.bind("<Map>", self._on_window_map)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self._schedule_ui_tick()
+
+    def _configure_ttk_theme(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=BG_TERMINAL,
+            background=BG_BTN,
+            foreground=FG_PRIMARY,
+            arrowcolor=FG_ACCENT,
+            bordercolor=OUTER_BORDER_BLUE,
+            lightcolor=BG_PANEL,
+            darkcolor=BG_PANEL,
+            selectbackground=OUTER_BORDER_BLUE,
+            selectforeground=FG_PRIMARY,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", BG_TERMINAL)],
+            foreground=[("readonly", FG_PRIMARY)],
+            selectbackground=[("readonly", BG_TERMINAL)],
+            selectforeground=[("readonly", FG_PRIMARY)],
+        )
+
+    def _build_ui(self) -> None:
+        # Outer #2b4cc4 blue border frame wrapping the dark interior.
+        self.outer_frame = tk.Frame(self.root, bg=OUTER_BORDER_BLUE, bd=0)
+        self.outer_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.inner_frame = tk.Frame(self.outer_frame, bg=BG_DARK, bd=0)
+        self.inner_frame.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
+
+        # ---- TOP BAR ----
+        self.top_bar = tk.Frame(self.inner_frame, bg=BG_PANEL, height=36)
+        self.top_bar.pack(fill=tk.X, side=tk.TOP)
+        self.top_bar.pack_propagate(False)
+
+        self.brand_label = tk.Label(
+            self.top_bar,
+            text="JOE FISH",
+            bg=BG_PANEL,
+            fg=FG_ACCENT,
+            font=("Segoe UI", 11, "bold"),
+            padx=10,
+            cursor="fleur",
+        )
+        self.brand_label.pack(side=tk.LEFT)
+
+        tk.Label(
+            self.top_bar,
+            text="Bankroll:",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(6, 3))
+
+        self.bankroll_entry = tk.Entry(
+            self.top_bar,
+            textvariable=self.bankroll_var,
+            width=9,
+            bg=BG_TERMINAL,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Consolas", 9, "bold"),
+        )
+        self.bankroll_entry.pack(side=tk.LEFT, padx=(0, 8), ipady=2)
+
+        tk.Label(
+            self.top_bar,
+            text="Goal:",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 3))
+
+        self.goal_entry = tk.Entry(
+            self.top_bar,
+            textvariable=self.goal_var,
+            width=9,
+            bg=BG_TERMINAL,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Consolas", 9, "bold"),
+        )
+        self.goal_entry.pack(side=tk.LEFT, padx=(0, 8), ipady=2)
+
+        # Custom window controls top-right: —, □, ✕
+        self.close_btn = tk.Button(
+            self.top_bar,
+            text="✕",
+            command=self.close,
+            bg=BG_PANEL,
+            fg=FG_PRIMARY,
+            activebackground=RED_STOP,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            width=3,
+            font=("Segoe UI", 10, "bold"),
+            bd=0,
+        )
+        self.close_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.max_btn = tk.Button(
+            self.top_bar,
+            text="□",
+            command=self.toggle_maximize,
+            bg=BG_PANEL,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            width=3,
+            font=("Segoe UI", 10, "bold"),
+            bd=0,
+        )
+        self.max_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.min_btn = tk.Button(
+            self.top_bar,
+            text="—",
+            command=self.minimize_window,
+            bg=BG_PANEL,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            width=3,
+            font=("Segoe UI", 10, "bold"),
+            bd=0,
+        )
+        self.min_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Bind window dragging on the top bar & brand title.
+        for drag_widget in (self.top_bar, self.brand_label):
+            drag_widget.bind("<ButtonPress-1>", self._start_drag)
+            drag_widget.bind("<B1-Motion>", self._on_drag)
+
+        # Thin blue separator under top bar
+        tk.Frame(self.inner_frame, bg=OUTER_BORDER_BLUE, height=2).pack(fill=tk.X)
+
+        # ---- BODY GRID ----
+        self.body = tk.Frame(self.inner_frame, bg=BG_DARK)
+        self.body.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        self.body.grid_columnconfigure(0, weight=0, minsize=108)
+        self.body.grid_columnconfigure(1, weight=3, minsize=290)
+        self.body.grid_columnconfigure(2, weight=2, minsize=190)
+        self.body.grid_rowconfigure(0, weight=1)
+        self.body.grid_rowconfigure(1, weight=1)
+        self.body.grid_rowconfigure(2, weight=2)
+
+        # ---- LEFT COLUMN: 3 stacked square buttons ----
+        self.hook_btn = tk.Button(
+            self.body,
+            text="HOOK /\nCYCLE",
+            command=self.on_hook_cycle_clicked,
+            bg=BG_BTN,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 9, "bold"),
+            width=12,
+            height=3,
+        )
+        self.hook_btn.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 6))
+
+        self.seat_btn = tk.Button(
+            self.body,
+            text=self._seat_button_text(),
+            command=self.on_seat_cycle_clicked,
+            bg=BG_BTN,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 9, "bold"),
+            width=12,
+            height=3,
+        )
+        self.seat_btn.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 6))
+
+        self.settings_btn = tk.Button(
+            self.body,
+            text="SETTINGS",
+            command=self.open_settings_modal,
+            bg=BG_BTN,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 9, "bold"),
+            width=12,
+            height=3,
+        )
+        self.settings_btn.grid(row=2, column=0, sticky="nsew", padx=(0, 8), pady=0)
+
+        # ---- MIDDLE COLUMN: 2 stacked dropdowns (Platform / Game-Room Profile) ----
+        mid_top = tk.Frame(self.body, bg=BG_DARK)
+        mid_top.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=(0, 6))
+        tk.Label(
+            mid_top,
+            text="Platform",
+            bg=BG_DARK,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 2))
+        self.platform_combo = ttk.Combobox(
+            mid_top,
+            textvariable=self.platform_var,
+            values=list(PLATFORM_PROFILES.keys()),
+            state="readonly",
+            style="Dark.TCombobox",
+            font=("Segoe UI", 9),
+        )
+        self.platform_combo.pack(fill=tk.X, ipady=3)
+        self.platform_combo.bind("<<ComboboxSelected>>", self._on_platform_changed)
+
+        mid_bot = tk.Frame(self.body, bg=BG_DARK)
+        mid_bot.grid(row=1, column=1, sticky="nsew", padx=(0, 8), pady=(0, 6))
+        tk.Label(
+            mid_bot,
+            text="Game / Room Profile",
+            bg=BG_DARK,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 2))
+        self.profile_combo = ttk.Combobox(
+            mid_bot,
+            textvariable=self.profile_var,
+            values=[],
+            state="readonly",
+            style="Dark.TCombobox",
+            font=("Segoe UI", 9),
+        )
+        self.profile_combo.pack(fill=tk.X, ipady=3)
+        self.profile_combo.bind("<<ComboboxSelected>>", self._on_profile_changed)
+
+        # ---- RIGHT COLUMN: Large bright green START (F8) over compact red STOP (Esc) ----
+        right_ctrl = tk.Frame(self.body, bg=BG_DARK)
+        right_ctrl.grid(row=0, column=2, rowspan=2, sticky="nsew", pady=(0, 6))
+        right_ctrl.grid_rowconfigure(0, weight=3)
+        right_ctrl.grid_rowconfigure(1, weight=1)
+        right_ctrl.grid_columnconfigure(0, weight=1)
+
+        self.start_btn = tk.Button(
+            right_ctrl,
+            text="START (F8)",
+            command=self.on_start_clicked,
+            bg=GREEN_START,
+            fg="#ffffff",
+            activebackground=GREEN_START_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 12, "bold"),
+        )
+        self.start_btn.grid(row=0, column=0, sticky="nsew", pady=(0, 5))
+
+        self.stop_btn = tk.Button(
+            right_ctrl,
+            text="STOP (Esc)",
+            command=lambda: self.on_stop_clicked(is_estop=True),
+            bg=RED_STOP,
+            fg="#ffffff",
+            activebackground=RED_STOP_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.stop_btn.grid(row=1, column=0, sticky="nsew")
+
+        # ---- BOTTOM-RIGHT WIDE INFO PANEL (spans Middle + Right columns) ----
+        self.info_panel = tk.Frame(
+            self.body,
+            bg=BG_TERMINAL,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+        )
+        self.info_panel.grid(row=2, column=1, columnspan=2, sticky="nsew")
+
+        self.info_text = tk.Label(
+            self.info_panel,
+            text="",
+            bg=BG_TERMINAL,
+            fg="#e2e8f0",
+            justify=tk.LEFT,
+            anchor="nw",
+            font=("Consolas", 8),
+            padx=8,
+            pady=5,
+        )
+        self.info_text.pack(fill=tk.BOTH, expand=True)
+
+    # ---- Window Drag / Minimize / Maximize / Close ----
+
+    def _start_drag(self, event: tk.Event[tk.Misc]) -> None:
+        if self._maximized:
+            return
+        self._drag_offset_x = int(event.x_root) - self.root.winfo_x()
+        self._drag_offset_y = int(event.y_root) - self.root.winfo_y()
+
+    def _on_drag(self, event: tk.Event[tk.Misc]) -> None:
+        if self._maximized:
+            return
+        new_x = int(event.x_root) - self._drag_offset_x
+        new_y = int(event.y_root) - self._drag_offset_y
+        self.root.geometry(f"+{new_x}+{new_y}")
+
+    def minimize_window(self) -> None:
+        """Minimize borderless window cleanly by temporarily releasing overrideredirect."""
+        try:
+            self.root.overrideredirect(False)
+            self.root.iconify()
+        except tk.TclError:
+            pass
+
+    def _on_window_map(self, _event: tk.Event[tk.Misc]) -> None:
+        try:
+            if self.root.state() == "normal":
+                self.root.overrideredirect(True)
+                self.root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+    def toggle_maximize(self) -> None:
+        """Toggle between compact floating bar and full-screen geometry."""
+        if not self._maximized:
+            self._normal_geometry = self.root.geometry()
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            self.root.geometry(f"{sw}x{sh}+0+0")
+            self._maximized = True
+        else:
+            self.root.geometry(self._normal_geometry)
+            self._maximized = False
+
+    # ---- Profile / Seat / Hook Actions ----
+
+    def _seat_button_text(self) -> str:
+        seat = self.boxes.seat_index
+        return f"SEAT #{seat}\n({SEAT_LABELS.get(seat, 'B-Left')})"
+
+    @staticmethod
+    def _format_profile_label(profile: GameProfile) -> str:
+        return f"{profile.name} ({profile.room_name}, Bet {profile.default_bet:g})"
+
+    def _populate_profiles_for_platform(self, platform: str) -> None:
+        profiles = PLATFORM_PROFILES.get(platform, [])
+        labels = [self._format_profile_label(p) for p in profiles]
+        self.profile_combo["values"] = labels
+        if labels:
+            self.profile_var.set(labels[0])
+
+    def get_selected_profile(self) -> GameProfile:
+        platform = self.platform_var.get()
+        profiles = PLATFORM_PROFILES.get(platform) or PLATFORM_PROFILES["VBlink"]
+        selected_label = self.profile_var.get()
+        for profile in profiles:
+            if self._format_profile_label(profile) == selected_label:
+                return profile
+        return profiles[0]
+
+    def _on_platform_changed(self, _event: tk.Event[tk.Misc]) -> None:
+        self._populate_profiles_for_platform(self.platform_var.get())
+        prof = self.get_selected_profile()
+        self._set_status_message(f"Profile: {prof.platform} / {prof.room_name} (Bet {prof.default_bet:g})")
+
+    def _on_profile_changed(self, _event: tk.Event[tk.Misc]) -> None:
+        prof = self.get_selected_profile()
+        self._set_status_message(f"Selected: {prof.name} ({prof.room_name})")
+
+    def on_hook_cycle_clicked(self) -> HookedWindow | None:
+        """Hook and cycle candidate target windows prioritized by platform hints."""
+        profile = self.get_selected_profile()
+        win = self.window_hooker.cycle_hook(hints=profile.window_title_hints)
+        self.hooked_window = win
+        if win is None:
+            self._set_status_message("No visible non-JoeFish windows (>=320x200) found.")
+            return None
+
+        turret, bal_roi, jp_roi = WindowHooker.seat_geometry(win.rect, self.boxes.seat_index)
+        self.boxes = SavedBoxes(
+            seat_index=self.boxes.seat_index,
+            balance_roi=self.boxes.balance_roi or bal_roi,
+            jackpot_roi=self.boxes.jackpot_roi or jp_roi,
+            turret_origin=turret,
+            playfield_roi=self.boxes.playfield_roi or win.rect,
+        )
+        self.box_store.save(self.boxes)
+        self._set_status_message(f"Hooked: {win.title} ({win.width}x{win.height})")
+        return win
+
+    def on_seat_cycle_clicked(self) -> int:
+        """Cycle Seat #1 -> #2 -> #3 -> #4 and update default turret/ROI anchors."""
+        next_seat = (self.boxes.seat_index % 4) + 1
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
+        turret, bal_roi, jp_roi = WindowHooker.seat_geometry(win_rect, next_seat)
+        self.boxes = SavedBoxes(
+            seat_index=next_seat,
+            balance_roi=bal_roi,
+            jackpot_roi=jp_roi,
+            turret_origin=turret,
+            playfield_roi=self.boxes.playfield_roi or win_rect,
+        )
+        self.box_store.save(self.boxes)
+        self.seat_btn.configure(text=self._seat_button_text())
+        self._set_status_message(
+            f"Seat #{next_seat} ({SEAT_LABELS[next_seat]}) turret={turret}"
+        )
+        return next_seat
+
+    # ---- Settings Modal Popup ----
+
+    def open_settings_modal(self) -> tk.Toplevel:
+        """Open modal settings dialog with drawdown, toggles, ROI pickers, and digit calibrator."""
+        if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+            self._settings_dialog.lift()
+            return self._settings_dialog
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("JoeFish 2.0 — Settings & Calibration")
+        dlg.configure(bg=OUTER_BORDER_BLUE)
+        dlg.attributes("-topmost", True)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.geometry("430x450+120+100")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._settings_dialog = dlg
+
+        body = tk.Frame(dlg, bg=BG_DARK, padx=14, pady=12)
+        body.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
+
+        tk.Label(
+            body,
+            text="SETTINGS & CALIBRATION",
+            bg=BG_DARK,
+            fg=FG_ACCENT,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        # Max Drawdown %
+        dd_row = tk.Frame(body, bg=BG_DARK)
+        dd_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            dd_row,
+            text="Max Drawdown (%):",
+            bg=BG_DARK,
+            fg=FG_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Entry(
+            dd_row,
+            textvariable=self.max_drawdown_var,
+            width=8,
+            bg=BG_TERMINAL,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+        ).pack(side=tk.RIGHT, ipady=2)
+
+        # Feature Checkboxes
+        checks_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
+        checks_frame.pack(fill=tk.X, pady=(0, 10))
+        checkbox_specs = (
+            ("DXGI GPU Capture", self.dxgi_var),
+            ("Jackpot OCR (Read-Only)", self.jackpot_var),
+            ("Auto-Sync Balance", self.auto_sync_var),
+            ("Neural Classifier (ONNX)", self.neural_var),
+            ("RL Policy Advisor", self.rl_var),
+            ("Dry-Run (No Clicks)", self.dry_run_var),
+            ("Auto-Tune Soft Params", self.auto_tune_var),
+        )
+        for idx, (label, var) in enumerate(checkbox_specs):
+            cb = tk.Checkbutton(
+                checks_frame,
+                text=label,
+                variable=var,
+                bg=BG_PANEL,
+                fg=FG_PRIMARY,
+                activebackground=BG_PANEL,
+                activeforeground=FG_PRIMARY,
+                selectcolor=BG_TERMINAL,
+                highlightthickness=0,
+                bd=0,
+                anchor="w",
+                font=("Segoe UI", 9),
+            )
+            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=4, pady=3)
+
+        # Translucent ROI Pickers
+        roi_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
+        roi_frame.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            roi_frame,
+            text="Screen ROI Drag Pickers (1:1 Physical Pixels)",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        roi_btns = tk.Frame(roi_frame, bg=BG_PANEL)
+        roi_btns.pack(fill=tk.X)
+        for col, (lbl, attr) in enumerate(
+            (
+                ("Balance ROI", "balance_roi"),
+                ("Jackpot ROI", "jackpot_roi"),
+                ("Playfield ROI", "playfield_roi"),
+            )
+        ):
+            tk.Button(
+                roi_btns,
+                text=lbl,
+                command=lambda a=attr, name=lbl: self._launch_roi_picker(dlg, name, a),
+                bg=BG_BTN,
+                fg=FG_PRIMARY,
+                activebackground=BG_BTN_HOVER,
+                activeforeground="#ffffff",
+                relief=tk.FLAT,
+                highlightthickness=1,
+                highlightbackground=OUTER_BORDER_BLUE,
+                font=("Segoe UI", 8, "bold"),
+                pady=5,
+            ).grid(row=0, column=col, sticky="ew", padx=3)
+            roi_btns.grid_columnconfigure(col, weight=1)
+
+        # 1-Click Calibrate Digits
+        cal_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
+        cal_frame.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            cal_frame,
+            text="Digit Template Calibration (0–9)",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+
+        cal_row = tk.Frame(cal_frame, bg=BG_PANEL)
+        cal_row.pack(fill=tk.X)
+        truth_var = tk.StringVar(value=self.bankroll_var.get())
+        tk.Entry(
+            cal_row,
+            textvariable=truth_var,
+            width=12,
+            bg=BG_TERMINAL,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Consolas", 9),
+        ).pack(side=tk.LEFT, padx=(0, 8), ipady=2)
+
+        cov_label = tk.Label(
+            cal_frame,
+            text=self._format_calibration_coverage(),
+            bg=BG_PANEL,
+            fg=FG_ACCENT,
+            font=("Consolas", 8),
+            anchor="w",
+        )
+
+        def _do_calibrate() -> None:
+            msg = self.calibrate_digits_once(truth_var.get())
+            cov_label.configure(text=f"{self._format_calibration_coverage()} | {msg}")
+
+        tk.Button(
+            cal_row,
+            text="Calibrate Digits",
+            command=_do_calibrate,
+            bg=OUTER_BORDER_BLUE,
+            fg="#ffffff",
+            activebackground="#3b5bdb",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=4,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        cov_label.pack(fill=tk.X, pady=(6, 0))
+
+        # Apply & Close
+        tk.Button(
+            body,
+            text="Save & Close",
+            command=dlg.destroy,
+            bg=GREEN_START,
+            fg="#ffffff",
+            activebackground=GREEN_START_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            pady=6,
+        ).pack(fill=tk.X, side=tk.BOTTOM)
+
+        return dlg
+
+    def _format_calibration_coverage(self) -> str:
+        summary = self.calibrator.coverage_summary(min_samples=3)
+        covered = len(summary["covered_digits"])
+        total = summary["total_templates"]
+        return f"Covered: {covered}/10 digits ({total} templates)"
+
+    def _launch_roi_picker(self, parent: tk.Toplevel, label: str, attr_name: str) -> None:
+        def _on_picked(rect: tuple[int, int, int, int]) -> None:
+            data = self.boxes.to_dict()
+            data[attr_name] = list(rect)
+            self.boxes = SavedBoxes.from_dict(data)
+            self.box_store.save(self.boxes)
+            self._set_status_message(f"Saved {label}: {rect}")
+
+        RoiDragOverlay(parent, label, _on_picked)
+
+    def calibrate_digits_once(self, truth_digits: str) -> str:
+        """Capture current balance ROI and add confirmed digit templates atomically."""
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
+        _, default_bal, _ = WindowHooker.seat_geometry(win_rect, self.boxes.seat_index)
+        bal_roi = self.boxes.balance_roi or default_bal
+        capturer = FrameCapturer(use_dxgi=self.dxgi_var.get())
+        try:
+            crop = capturer.grab(region=bal_roi)
+        finally:
+            capturer.close()
+
+        if crop is None:
+            return "Capture failed"
+        try:
+            added = self.calibrator.add_confirmed_crop(crop, truth_digits)
+            msg = f"Saved +{added} templates"
+            self._set_status_message(msg)
+            return msg
+        except ValueError as exc:
+            msg = str(exc)
+            self._set_status_message(f"Calibration: {msg}")
+            return msg
+
+    # ---- Start / Stop Session ----
+
+    def _parse_float(self, raw: str, fallback: float) -> float:
+        try:
+            val = float(raw.strip())
+            return val if val > 0.0 else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    def on_start_clicked(self) -> None:
+        """Start the ContinuousSessionRunner in a worker thread with current UI controls."""
+        if self.runner is not None and self.runner.is_running:
+            self._set_status_message("Session already running.")
+            return
+
+        if self.fsm.is_estop_latched:
+            self.fsm.clear_emergency_stop("Operator clicked START (F8)")
+
+        anchor = self._parse_float(self.bankroll_var.get(), 1000.0)
+        goal = self._parse_float(self.goal_var.get(), anchor + self.config.target_profit)
+        max_dd = min(100.0, max(1.0, self._parse_float(self.max_drawdown_var.get(), 100.0)))
+        profile = self.get_selected_profile()
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1280, 720)
+
+        self.runner = ContinuousSessionRunner(
+            anchor_balance=anchor,
+            goal_balance=goal,
+            config_path=self.config_path,
+            profile=profile,
+            boxes=self.boxes,
+            window_rect=win_rect,
+            fsm=self.fsm,
+            dry_run=self.dry_run_var.get(),
+            auto_tune=self.auto_tune_var.get(),
+            max_drawdown_percent=max_dd,
+            use_dxgi=self.dxgi_var.get(),
+            jackpot_ocr_enabled=self.jackpot_var.get(),
+            auto_sync_balance=self.auto_sync_var.get(),
+            neural_classifier_enabled=self.neural_var.get(),
+            enable_rl_policy=self.rl_var.get(),
+            on_status=self._on_runner_status,
+        )
+        self.runner.start()
+
+    def on_stop_clicked(self, *, is_estop: bool = True) -> None:
+        """Stop or emergency-stop the running session immediately."""
+        reason = "ESC" if is_estop else "MANUAL_DISARM"
+        if is_estop:
+            self.fsm.trigger_emergency_stop("STOP (Esc) triggered")
+        else:
+            self.fsm.disarm("Clean disarm (F9)")
+
+        if self.runner is not None:
+            self.runner.stop(reason=reason, join_timeout=1.5)
+        self._set_status_message("EMERGENCY STOP LATCHED" if is_estop else "Disarmed cleanly.")
+
+    def _on_runner_status(self, snapshot: LiveStatusSnapshot) -> None:
+        self._latest_snapshot = snapshot
+
+    def _set_status_message(self, message: str) -> None:
+        snap = self._latest_snapshot
+        self._latest_snapshot = LiveStatusSnapshot(
+            state=self.fsm.state.value,
+            mode=snap.mode,
+            break_remaining_s=snap.break_remaining_s,
+            break_reason=snap.break_reason,
+            backend=snap.backend,
+            rtt_ms=snap.rtt_ms,
+            param_generation=self.learned_generation,
+            anchor_balance=self._parse_float(self.bankroll_var.get(), snap.anchor_balance),
+            current_balance=snap.current_balance,
+            goal_balance=self._parse_float(self.goal_var.get(), snap.goal_balance),
+            stake=snap.stake,
+            cadence_ms=snap.cadence_ms,
+            preplay_phase=snap.preplay_phase,
+            live_qsum_phase=snap.live_qsum_phase,
+            cusum_multiplier=snap.cusum_multiplier,
+            jackpot_last=snap.jackpot_last,
+            jackpot_peak=snap.jackpot_peak,
+            seat_index=self.boxes.seat_index,
+            shots_fired=snap.shots_fired,
+            capture_recoveries=snap.capture_recoveries,
+            stop_reason=snap.stop_reason,
+            status_message=message,
+        )
+        self._refresh_info_panel()
+
+    def _refresh_info_panel(self) -> None:
+        s = self._latest_snapshot
+        brk = f"{s.break_reason} {s.break_remaining_s:.0f}s" if s.break_remaining_s > 0 else "--"
+        jp = (
+            f"{s.jackpot_last:.0f} (pk {s.jackpot_peak:.0f})"
+            if s.jackpot_last is not None and s.jackpot_peak is not None
+            else "--"
+        )
+        lines = [
+            f"STATE: {s.state:<10} | MODE: {s.mode:<9} | BREAK: {brk}",
+            f"BACKEND: {s.backend:<6} | RTT: {s.rtt_ms:5.1f}ms  | PARAM GEN: Gen {s.param_generation}",
+            f"BAL/GOAL: {s.current_balance:7.1f} / {s.goal_balance:7.1f}  | STAKE/CAD: {s.stake:5.2f} / {s.cadence_ms:4.0f}ms",
+            f"Q-SUM: {s.preplay_phase} -> {s.live_qsum_phase} (x{s.cusum_multiplier:.2f}) | JACKPOT: {jp}",
+            f"SEAT: #{s.seat_index} ({SEAT_LABELS.get(s.seat_index, '')}) | SHOTS: {s.shots_fired:<5} | RECOVERIES: {s.capture_recoveries}",
+            f"MSG: {s.status_message[:64]}",
+        ]
+        try:
+            self.info_text.configure(text="\n".join(lines))
+        except tk.TclError:
+            pass
+
+    def _schedule_ui_tick(self) -> None:
+        if self._closed:
+            return
+        if self.runner is not None:
+            self._latest_snapshot = self.runner.get_snapshot()
+        self._refresh_info_panel()
+        self.root.after(150, self._schedule_ui_tick)
+
+    def close(self) -> None:
+        """Stop background workers, release hotkey guard, and destroy the window cleanly."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.hotkey_guard.stop(timeout=0.5)
+        except Exception:
+            pass
+        try:
+            if self.runner is not None:
+                self.runner.stop(reason="GUI_CLOSED", join_timeout=1.5)
+        except Exception:
+            pass
+        try:
+            if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
+                self._settings_dialog.destroy()
+        except tk.TclError:
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def run(self) -> int:
+        """Enter the Tkinter main loop."""
+        self.root.mainloop()
+        return 0
+
+
+def main(config_path: str | Path = "config/joefish_v2.json") -> int:
+    """Launch the JoeFish 2.0 floating control bar GUI."""
+    enable_windows_dpi_awareness()
+    app = JoeFishApp(config_path=config_path)
+    return app.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

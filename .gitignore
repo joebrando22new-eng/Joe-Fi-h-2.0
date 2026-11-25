@@ -1,0 +1,29 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging, PyInstaller outputs & virtual environments
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# Runtime state, SQLite WAL files & calibration outputs
+telemetry/live_session/
+telemetry/*.db
+telemetry/*.db-wal
+telemetry/*.db-shm
+telemetry/improvement_ledger.jsonl
+telemetry/templates/session_templates.json
+config/boxes.json
+config/learned_params.json
+*.tmp
+
+# OS artifacts
+.DS_Store
+Thumbs.db
