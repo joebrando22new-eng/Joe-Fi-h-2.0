@@ -14,7 +14,6 @@ Audit invariants:
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import csv
 from dataclasses import dataclass
 import math
@@ -24,64 +23,10 @@ import statistics
 from typing import Sequence
 
 from budget.policy import DEFAULT_ALLOWED_BETS, snap_to_turret_bet
+from policy.cusum import PageHinkleyCusum as WindowedCusum
 
 
 DEFAULT_BLOCK_SIZE: int = 50
-
-
-class WindowedCusum:
-    """Unbiased 20-shot Page-Hinkley CUSUM mirroring ``policy/cusum.py``."""
-
-    def __init__(
-        self,
-        h: float = 0.25,
-        drift_slack: float = 0.08,
-        min_samples: int = 40,
-        batch_window: int = 20,
-        expected_rtp: float = 0.94,
-    ) -> None:
-        self.h: float = float(h)
-        self.drift_slack: float = float(drift_slack)
-        self.min_samples: int = int(min_samples)
-        self.batch_window: int = int(batch_window)
-        self.expected_rtp: float = float(expected_rtp)
-        self._window: deque[float] = deque(maxlen=self.batch_window)
-        self._sample_count: int = 0
-        self.pos: float = 0.0
-        self.neg: float = 0.0
-
-    @property
-    def phase(self) -> str:
-        if self._sample_count < self.min_samples:
-            return "NEUTRAL"
-        if self.pos >= self.h and self.pos > self.neg:
-            return "HOT"
-        if self.neg >= self.h and self.neg > self.pos:
-            return "COLD"
-        return "NEUTRAL"
-
-    @property
-    def multiplier(self) -> float:
-        phase = self.phase
-        span = max(min(1.0, self.h * 3.0), 1e-6)
-        if phase == "HOT":
-            return max(0.5, min(1.5, 1.0 + 0.5 * min(1.0, self.pos / span)))
-        if phase == "COLD":
-            return max(0.5, min(1.5, 1.0 - 0.5 * min(1.0, self.neg / span)))
-        return 1.0
-
-    def update(self, return_ratio: float) -> str:
-        r = max(0.0, float(return_ratio))
-        self._window.append(r)
-        self._sample_count += 1
-        w_len = len(self._window)
-        if w_len >= min(self.batch_window, self.min_samples):
-            batch_mean = sum(self._window) / float(w_len)
-            step = (batch_mean - self.expected_rtp) / float(w_len)
-            slack_step = self.drift_slack / float(w_len)
-            self.pos = max(0.0, min(1.0, self.pos + step - slack_step))
-            self.neg = max(0.0, min(1.0, self.neg - step - slack_step))
-        return self.phase
 
 
 @dataclass(frozen=True)

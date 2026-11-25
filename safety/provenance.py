@@ -156,6 +156,10 @@ def _verify_safety_floors(config: JoeFishConfig) -> None:
     if base_bet <= 0.0:
         raise ConfigVerificationError(f"'base_bet' must be > 0, got {base_bet}")
 
+    target_profit = _require_number("target_profit", config.target_profit)
+    if target_profit <= 0.0:
+        raise ConfigVerificationError(f"'target_profit' must be > 0, got {target_profit}")
+
     dpi_scale = _require_number("dpi_scale", config.dpi_scale)
     if dpi_scale <= 0.0:
         raise ConfigVerificationError(f"'dpi_scale' must be > 0, got {dpi_scale}")
@@ -166,6 +170,14 @@ def _verify_safety_floors(config: JoeFishConfig) -> None:
             f"'max_drawdown_percent' must be in (0, 100], got {max_dd}"
         )
 
+    cusum_h = _require_number("cusum_threshold_h", config.cusum_threshold_h)
+    if cusum_h <= 0.0:
+        raise ConfigVerificationError(f"'cusum_threshold_h' must be > 0, got {cusum_h}")
+
+    cusum_slack = _require_number("cusum_drift_slack", config.cusum_drift_slack)
+    if cusum_slack < 0.0:
+        raise ConfigVerificationError(f"'cusum_drift_slack' must be >= 0, got {cusum_slack}")
+
     cusum_min = _require_int("cusum_min_samples", config.cusum_min_samples)
     if cusum_min < 1:
         raise ConfigVerificationError(f"'cusum_min_samples' must be >= 1, got {cusum_min}")
@@ -173,6 +185,17 @@ def _verify_safety_floors(config: JoeFishConfig) -> None:
     max_bounces = _require_int("max_ricochet_bounces", config.max_ricochet_bounces)
     if max_bounces < 0:
         raise ConfigVerificationError(f"'max_ricochet_bounces' must be >= 0, got {max_bounces}")
+
+    require_match = _require_bool("require_server_and_room_match", config.require_server_and_room_match)
+    if require_match:
+        if not isinstance(config.table_fingerprint, str) or not config.table_fingerprint.strip():
+            raise ConfigVerificationError(
+                "'table_fingerprint' must be non-empty when 'require_server_and_room_match' is true"
+            )
+        if not isinstance(config.room_name, str) or not config.room_name.strip():
+            raise ConfigVerificationError(
+                "'room_name' must be non-empty when 'require_server_and_room_match' is true"
+            )
 
 
 def load_and_verify_config(config_path: str | Path) -> JoeFishConfig:

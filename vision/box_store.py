@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any, Mapping
 
 
@@ -107,6 +109,7 @@ class PersistedBoxStore:
 
     def __init__(self, path: str | Path = "config/boxes.json") -> None:
         self.path: Path = Path(path)
+        self._io_lock: threading.Lock = threading.Lock()
 
     def exists(self) -> bool:
         """Return True if the persisted boxes file currently exists."""
@@ -139,48 +142,62 @@ class PersistedBoxStore:
         return SavedBoxes.from_dict(payload)
 
     def save(self, boxes: SavedBoxes, key: str | None = None) -> Path:
-        """Atomically persist SavedBoxes via sibling .tmp + os.fsync() + os.replace()."""
+        """Atomically persist SavedBoxes via unique sibling .tmp + os.fsync() + retryable os.replace()."""
         if not isinstance(boxes, SavedBoxes):
             raise TypeError(f"Expected SavedBoxes instance, got {type(boxes).__name__}")
 
         # Re-validate via round-trip before writing.
         validated = SavedBoxes.from_dict(boxes.to_dict())
 
-        existing: dict[str, Any] = {}
-        if self.path.is_file():
-            try:
-                loaded = self._read_raw_payload()
-                if loaded is not None:
-                    existing = loaded
-            except ValueError:
-                existing = {}
-
-        if key is None:
-            payload = validated.to_dict()
-            if isinstance(existing.get("tables"), dict) and existing["tables"]:
-                payload["tables"] = existing["tables"]
-        else:
-            payload = dict(existing) if existing else SavedBoxes().to_dict()
-            tables = dict(payload.get("tables", {})) if isinstance(payload.get("tables"), dict) else {}
-            tables[key] = validated.to_dict()
-            payload["tables"] = tables
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_name(f"{self.path.name}.tmp")
-        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
-        except Exception:
-            if tmp_path.exists():
+        with self._io_lock:
+            existing: dict[str, Any] = {}
+            if self.path.is_file():
                 try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
+                    loaded = self._read_raw_payload()
+                    if loaded is not None:
+                        existing = loaded
+                except ValueError:
+                    existing = {}
+
+            if key is None:
+                payload = validated.to_dict()
+                if isinstance(existing.get("tables"), dict) and existing["tables"]:
+                    payload["tables"] = existing["tables"]
+            else:
+                payload = dict(existing) if existing else SavedBoxes().to_dict()
+                tables = dict(payload.get("tables", {})) if isinstance(payload.get("tables"), dict) else {}
+                tables[key] = validated.to_dict()
+                payload["tables"] = tables
+
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_name(
+                f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as handle:
+                    handle.write(serialized)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                last_err: PermissionError | None = None
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_path, self.path)
+                        last_err = None
+                        break
+                    except PermissionError as exc:
+                        last_err = exc
+                        if attempt < 2:
+                            time.sleep(0.015 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
 
         return self.path

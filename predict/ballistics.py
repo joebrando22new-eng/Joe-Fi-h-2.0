@@ -129,24 +129,28 @@ class BallisticsSolver:
         x1, y1, x2, y2 = bounds
         return max(x1, min(x2, x)), max(y1, min(y2, y))
 
-    @staticmethod
     def _solve_single_bounce(
+        self,
         origin_x: float,
         origin_y: float,
-        intercept_x: float,
-        intercept_y: float,
+        px_tau: float,
+        py_tau: float,
+        vx: float,
+        vy: float,
+        direct_aim_x: float,
+        direct_aim_y: float,
         bounds: Bounds,
     ) -> InterceptPoint | None:
-        """Reflect predicted intercept across the closest valid side/top wall and intersect ray."""
+        """Mirror target trajectory across the closest valid side/top wall and solve exact 1-bounce hit."""
         x1, y1, x2, y2 = (float(v) for v in bounds)
         if x2 <= x1 or y2 <= y1:
             return None
 
-        # Candidate walls: left (x=x1), right (x=x2), top (y=y1), sorted by distance to intercept.
+        # Rank side/top walls by distance to predicted direct intercept.
         candidates: list[tuple[float, str]] = [
-            (abs(intercept_x - x1), "left"),
-            (abs(x2 - intercept_x), "right"),
-            (abs(intercept_y - y1), "top"),
+            (abs(direct_aim_x - x1), "left"),
+            (abs(x2 - direct_aim_x), "right"),
+            (abs(direct_aim_y - y1), "top"),
         ]
         candidates.sort(key=lambda item: item[0])
 
@@ -154,43 +158,49 @@ class BallisticsSolver:
             if wall == "left":
                 if origin_x <= x1 + 1e-6:
                     continue
-                mirror_x = 2.0 * x1 - intercept_x
+                m_px = 2.0 * x1 - px_tau
+                t_b = self._flight_time_s(m_px - origin_x, py_tau - origin_y, -vx, vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, bounds)
+                mirror_x = 2.0 * x1 - ix
                 denom = mirror_x - origin_x
                 if abs(denom) <= 1e-9:
                     continue
                 u = (x1 - origin_x) / denom
                 if u < 0.0 or u > 1.0:
                     continue
-                hit_y = origin_y + u * (intercept_y - origin_y)
-                hit_y = max(y1, min(y2, hit_y))
+                hit_y = max(y1, min(y2, origin_y + u * (iy - origin_y)))
                 return InterceptPoint(x1, hit_y)
 
             if wall == "right":
                 if origin_x >= x2 - 1e-6:
                     continue
-                mirror_x = 2.0 * x2 - intercept_x
+                m_px = 2.0 * x2 - px_tau
+                t_b = self._flight_time_s(m_px - origin_x, py_tau - origin_y, -vx, vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, bounds)
+                mirror_x = 2.0 * x2 - ix
                 denom = mirror_x - origin_x
                 if abs(denom) <= 1e-9:
                     continue
                 u = (x2 - origin_x) / denom
                 if u < 0.0 or u > 1.0:
                     continue
-                hit_y = origin_y + u * (intercept_y - origin_y)
-                hit_y = max(y1, min(y2, hit_y))
+                hit_y = max(y1, min(y2, origin_y + u * (iy - origin_y)))
                 return InterceptPoint(x2, hit_y)
 
             if wall == "top":
                 if origin_y <= y1 + 1e-6:
                     continue
-                mirror_y = 2.0 * y1 - intercept_y
+                m_py = 2.0 * y1 - py_tau
+                t_b = self._flight_time_s(px_tau - origin_x, m_py - origin_y, vx, -vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, bounds)
+                mirror_y = 2.0 * y1 - iy
                 denom = mirror_y - origin_y
                 if abs(denom) <= 1e-9:
                     continue
                 u = (y1 - origin_y) / denom
                 if u < 0.0 or u > 1.0:
                     continue
-                hit_x = origin_x + u * (intercept_x - origin_x)
-                hit_x = max(x1, min(x2, hit_x))
+                hit_x = max(x1, min(x2, origin_x + u * (ix - origin_x)))
                 return InterceptPoint(hit_x, y1)
 
         return None
@@ -204,24 +214,19 @@ class BallisticsSolver:
         bounds: Bounds | None = None,
         prefer_ricochet: bool = False,
     ) -> InterceptPoint:
-        """Compute direct aim point or 1-bounce wall impact point for a moving target."""
+        """Compute direct aim point or exact 1-bounce wall impact point for a moving target."""
         ox = float(origin_x)
         oy = float(origin_y)
+        vx = float(target.vx)
+        vy = float(target.vy)
         latency_s = max(0.0, (float(rtt_ms) + self.lead_bias_ms) / 1000.0)
 
-        px_tau = float(target.x) + float(target.vx) * latency_s
-        py_tau = float(target.y) + float(target.vy) * latency_s
+        px_tau = float(target.x) + vx * latency_s
+        py_tau = float(target.y) + vy * latency_s
 
-        flight_s = self._flight_time_s(
-            px_tau - ox,
-            py_tau - oy,
-            float(target.vx),
-            float(target.vy),
-        )
-        total_lead_s = latency_s + flight_s
-
-        aim_x = float(target.x) + float(target.vx) * total_lead_s
-        aim_y = float(target.y) + float(target.vy) * total_lead_s
+        flight_s = self._flight_time_s(px_tau - ox, py_tau - oy, vx, vy)
+        aim_x = px_tau + vx * flight_s
+        aim_y = py_tau + vy * flight_s
 
         if bounds is not None:
             x1, y1, x2, y2 = (float(v) for v in bounds)
@@ -231,7 +236,9 @@ class BallisticsSolver:
             aim_x, aim_y = self._clamp_to_bounds(aim_x, aim_y, norm_bounds)
 
             if prefer_ricochet and self.max_bounces >= 1:
-                bounce_pt = self._solve_single_bounce(ox, oy, aim_x, aim_y, norm_bounds)
+                bounce_pt = self._solve_single_bounce(
+                    ox, oy, px_tau, py_tau, vx, vy, aim_x, aim_y, norm_bounds
+                )
                 if bounce_pt is not None:
                     return bounce_pt
 

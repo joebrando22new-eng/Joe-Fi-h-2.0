@@ -37,6 +37,11 @@ from vision.neural_onnx import OnnxDigitClassifier
 from vision.template_calibrator import DigitTemplateCalibrator
 
 
+TARGET_LOOP_PERIOD_S: float = 1.0 / 30.0
+MAX_RTT_CONFIRMATION_WINDOW_S: float = 1.0
+BREAK_EVEN_SETTLE_TIMEOUT_S: float = 1.2
+
+
 @dataclass(frozen=True)
 class LiveStatusSnapshot:
     """Thread-safe telemetry snapshot displayed by the GUI info panel or CLI."""
@@ -63,6 +68,79 @@ class LiveStatusSnapshot:
     capture_recoveries: int = 0
     stop_reason: str = ""
     status_message: str = "Idle"
+    loop_ms: float = 0.0
+    ocr_valid_reads: int = 0
+    ocr_abstained_reads: int = 0
+
+
+class _PendingShotLedger:
+    """Tracks in-flight wagers across multi-shot bursts without dropping stakes or poisoning RTT."""
+
+    def __init__(self) -> None:
+        self.baseline_balance: float = 0.0
+        self.pending_wager: float = 0.0
+        self.pending_shots: int = 0
+        self.first_dispatch_ts: float | None = None
+        self.last_dispatch_ts: float | None = None
+
+    @property
+    def has_pending(self) -> bool:
+        return self.pending_shots > 0 and self.pending_wager > 0.0
+
+    def record_dispatch(self, *, ts: float, stake: float, balance_before: float) -> None:
+        if not self.has_pending:
+            self.baseline_balance = float(balance_before)
+            self.first_dispatch_ts = float(ts)
+        self.pending_wager += float(stake)
+        self.pending_shots += 1
+        self.last_dispatch_ts = float(ts)
+
+    def try_settle(
+        self,
+        *,
+        new_balance: float,
+        now: float,
+    ) -> tuple[float, float, int, float | None] | None:
+        """Settle pending shots on verified balance delta or break-even timeout.
+
+        Returns ``(settled_wager, payout, shot_count, rtt_dispatch_ts_or_none)`` or ``None``.
+        """
+        if not self.has_pending or self.first_dispatch_ts is None or self.last_dispatch_ts is None:
+            return None
+
+        delta_changed = abs(float(new_balance) - self.baseline_balance) > 1e-6
+        timed_out_breakeven = (float(now) - self.last_dispatch_ts) >= BREAK_EVEN_SETTLE_TIMEOUT_S
+        if not delta_changed and not timed_out_breakeven:
+            return None
+
+        settled_wager = self.pending_wager
+        settled_shots = self.pending_shots
+        payout = max(0.0, float(new_balance) - (self.baseline_balance - settled_wager))
+
+        # Only observe RTT when balance visibly changed within a sane confirmation window.
+        rtt_ts: float | None = None
+        if delta_changed and 0.0 <= (float(now) - self.first_dispatch_ts) <= MAX_RTT_CONFIRMATION_WINDOW_S:
+            rtt_ts = self.first_dispatch_ts
+
+        self.pending_wager = 0.0
+        self.pending_shots = 0
+        self.first_dispatch_ts = None
+        self.last_dispatch_ts = None
+        return settled_wager, payout, settled_shots, rtt_ts
+
+
+class _CaptureState:
+    """Tracks DXGI unchanged-frame reuse, repeated-error mss failover, and sustained loss."""
+
+    def __init__(self, capturer: FrameCapturer) -> None:
+        self.capturer: FrameCapturer = capturer
+        self.prev_backend: str = capturer.backend
+        self.last_good_frame: np.ndarray | None = None
+        self.last_good_frame_ts: float | None = None
+        self.last_fresh_frame_id: int = 0
+        self.consecutive_grab_errors: int = 0
+        self.no_frame_since_ts: float | None = None
+        self.capture_recoveries: int = 0
 
 
 class ContinuousSessionRunner:
@@ -100,6 +178,7 @@ class ContinuousSessionRunner:
         ocr: Any | None = None,
         detector: Any | None = None,
         max_seconds: float | None = None,
+        capture_lost_timeout_s: float = 10.0,
     ) -> None:
         self.root: Path = (
             Path(root).resolve()
@@ -156,6 +235,7 @@ class ContinuousSessionRunner:
         self.dry_run: bool = bool(dry_run)
         self.auto_tune: bool = bool(auto_tune)
         self.max_seconds: float | None = max_seconds
+        self.capture_lost_timeout_s: float = max(0.05, float(capture_lost_timeout_s))
 
         self.templates_path: Path = Path(templates_path)
         self.boxes_path: Path = Path(boxes_path)
@@ -164,7 +244,7 @@ class ContinuousSessionRunner:
         self.debrief_path: Path = Path(debrief_path)
         self.ledger_path: Path = Path(ledger_path)
 
-        self.window_rect: tuple[int, int, int, int] = window_rect or (0, 0, 1280, 720)
+        self.window_rect: tuple[int, int, int, int] = window_rect or (0, 0, 1360, 767)
         self.boxes: SavedBoxes = boxes or PersistedBoxStore(self.boxes_path).load()
         self.fsm: JoeFishSessionFsm = fsm or JoeFishSessionFsm()
         self._on_status = on_status
@@ -248,6 +328,15 @@ class ContinuousSessionRunner:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=join_timeout)
 
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait for the worker thread to finish; return True if stopped, False if still alive."""
+        thread = self._thread
+        if thread is None:
+            return True
+        if thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        return not thread.is_alive()
+
     def _resolve_rois(
         self,
     ) -> tuple[
@@ -299,6 +388,101 @@ class ContinuousSessionRunner:
                 best = target
         return best
 
+    def _capture_with_failover(
+        self,
+        cap_state: _CaptureState,
+        journal: TelemetryJournal,
+        now: float,
+    ) -> tuple[np.ndarray | None, bool]:
+        """Grab frame with 2.0s DXGI unchanged-frame reuse and mss failover on >=2 errors."""
+        frame: np.ndarray | None = None
+        grab_failed = False
+        try:
+            frame = cap_state.capturer.grab(region=self.window_rect)
+        except Exception:
+            grab_failed = True
+            frame = None
+
+        if cap_state.prev_backend == "dxgi" and cap_state.capturer.backend == "mss":
+            cap_state.capture_recoveries += 1
+            journal.log_event(
+                "CAPTURE_FAILOVER_MSS",
+                {"reason": "internal_dxgi_failover", "recoveries": cap_state.capture_recoveries},
+                state=self.fsm.state.value,
+            )
+        cap_state.prev_backend = cap_state.capturer.backend
+
+        if frame is not None:
+            is_fresh = frame is not cap_state.last_good_frame
+            cap_state.last_good_frame = frame
+            cap_state.last_good_frame_ts = now
+            cap_state.consecutive_grab_errors = 0
+            cap_state.no_frame_since_ts = None
+            if is_fresh:
+                cap_state.last_fresh_frame_id += 1
+            return frame, is_fresh
+
+        if grab_failed:
+            cap_state.consecutive_grab_errors += 1
+
+        stale_elapsed = (
+            now - cap_state.last_good_frame_ts
+            if cap_state.last_good_frame_ts is not None
+            else 999.0
+        )
+        if (
+            cap_state.capturer.backend == "dxgi"
+            and cap_state.last_good_frame is not None
+            and stale_elapsed <= 2.0
+            and cap_state.consecutive_grab_errors < 2
+        ):
+            return cap_state.last_good_frame, False
+
+        if cap_state.capturer.backend == "dxgi" and (
+            cap_state.consecutive_grab_errors >= 2 or stale_elapsed > 2.0
+        ):
+            cap_state.capturer.close()
+            cap_state.capturer = self._capturer_factory(False)
+            cap_state.prev_backend = cap_state.capturer.backend
+            cap_state.capture_recoveries += 1
+            cap_state.consecutive_grab_errors = 0
+            journal.log_event(
+                "CAPTURE_FAILOVER_MSS",
+                {"reason": "stale_or_repeated_error", "recoveries": cap_state.capture_recoveries},
+                state=self.fsm.state.value,
+            )
+            try:
+                frame = cap_state.capturer.grab(region=self.window_rect)
+                if frame is not None:
+                    cap_state.last_good_frame = frame
+                    cap_state.last_good_frame_ts = now
+                    cap_state.no_frame_since_ts = None
+                    cap_state.last_fresh_frame_id += 1
+                    return frame, True
+            except Exception:
+                frame = None
+
+        if cap_state.last_good_frame is not None and stale_elapsed <= 2.0:
+            return cap_state.last_good_frame, False
+
+        if cap_state.no_frame_since_ts is None:
+            cap_state.no_frame_since_ts = now
+        return None, False
+
+    def _arm_fsm_for_session(self) -> None:
+        if self.fsm.state in (SessionState.Disarmed, SessionState.Refused):
+            self.fsm.reset("New live session start")
+        for target_state, reason in (
+            (SessionState.Finding, "hooked game window"),
+            (SessionState.ProofShot, "pre-play verified"),
+            (SessionState.Verifying, "opening telemetry synced"),
+            (SessionState.Armed, "session armed"),
+        ):
+            if self.fsm.state == SessionState.Armed:
+                break
+            if not self.fsm.transition(target_state, reason):
+                break
+
     def _run_worker(self) -> None:
         # Soft parameter values from config + learned_params.json (never Tier-1 floors).
         cusum_h = float(self.learned_params.get("cusum_threshold_h", self.config.cusum_threshold_h))
@@ -308,7 +492,7 @@ class ContinuousSessionRunner:
         lead_bias_ms = float(self.learned_params.get("ballistics_lead_bias_ms", 0.0))
         ev_distance_weight = float(self.learned_params.get("ev_distance_weight", 0.50))
 
-        capturer = self._capturer_factory(self.use_dxgi)
+        cap_state = _CaptureState(self._capturer_factory(self.use_dxgi))
         journal = TelemetryJournal(self.journal_path)
         history = PersistentHistoryStore(self.history_db_path)
 
@@ -383,45 +567,33 @@ class ContinuousSessionRunner:
             state=self.fsm.state.value,
         )
 
-        # Transition FSM cleanly to Armed if starting from Idle/Disarmed/Refused.
-        if self.fsm.state in (SessionState.Disarmed, SessionState.Refused):
-            self.fsm.reset("New live session start")
-        for target_state, reason in (
-            (SessionState.Finding, "hooked game window"),
-            (SessionState.ProofShot, "pre-play verified"),
-            (SessionState.Verifying, "opening telemetry synced"),
-            (SessionState.Armed, "session armed"),
-        ):
-            if self.fsm.state == SessionState.Armed:
-                break
-            if not self.fsm.transition(target_state, reason):
-                break
+        self._arm_fsm_for_session()
 
         current_balance = self.anchor_balance
         shots_fired = 0
-        capture_recoveries = 0
         stop_reason = "MANUAL_STOP"
         last_mode = "BALANCED"
         last_stake = self.base_bet
         last_cadence_ms = 220.0
         total_wagered = 0.0
         total_returned = 0.0
+        ocr_valid_reads = 0
+        ocr_abstained_reads = 0
+        ema_loop_ms = 0.0
+        last_abstain_log_ts = 0.0
 
-        last_good_frame: np.ndarray | None = None
-        last_good_frame_ts: float | None = None
-        consecutive_grab_errors = 0
-        prev_backend = capturer.backend
-
-        last_shot_dispatch_ts: float | None = None
-        last_shot_stake: float = self.base_bet
-        last_balance_before_shot: float = current_balance
+        pending_ledger = _PendingShotLedger()
+        latest_targets_screen: list[TargetState] = []
+        last_detected_frame_id = -1
         last_cusum_log_ts: float = time.monotonic()
         next_shot_allowed_ts: float = 0.0
         start_wall_ts = time.monotonic()
 
         try:
             while not self._stop_event.is_set():
-                now = time.monotonic()
+                iter_start = time.monotonic()
+                now = iter_start
+
                 if self.max_seconds is not None and (now - start_wall_ts) >= self.max_seconds:
                     stop_reason = "MAX_DURATION_REACHED"
                     break
@@ -435,64 +607,22 @@ class ContinuousSessionRunner:
                     break
 
                 # 1. Capture frame with 2.0s unchanged-frame reuse & mss failover on >=2 errors.
-                frame: np.ndarray | None = None
-                grab_failed = False
-                try:
-                    frame = capturer.grab(region=self.window_rect)
-                except Exception:
-                    grab_failed = True
-                    frame = None
-
-                if prev_backend == "dxgi" and capturer.backend == "mss":
-                    capture_recoveries += 1
+                frame, is_fresh_frame = self._capture_with_failover(cap_state, journal, now)
+                if (
+                    frame is None
+                    and cap_state.no_frame_since_ts is not None
+                    and (now - cap_state.no_frame_since_ts) >= self.capture_lost_timeout_s
+                ):
+                    stop_reason = "CAPTURE_LOST"
+                    self.fsm.disarm(stop_reason)
                     journal.log_event(
-                        "CAPTURE_FAILOVER_MSS",
-                        {"reason": "internal_dxgi_failover", "recoveries": capture_recoveries},
+                        "CAPTURE_LOST",
+                        {"lost_seconds": round(now - cap_state.no_frame_since_ts, 3)},
                         state=self.fsm.state.value,
                     )
-                prev_backend = capturer.backend
+                    break
 
-                if frame is not None:
-                    last_good_frame = frame
-                    last_good_frame_ts = now
-                    consecutive_grab_errors = 0
-                else:
-                    if grab_failed:
-                        consecutive_grab_errors += 1
-                    stale_elapsed = (
-                        now - last_good_frame_ts if last_good_frame_ts is not None else 999.0
-                    )
-                    if (
-                        capturer.backend == "dxgi"
-                        and last_good_frame is not None
-                        and stale_elapsed <= 2.0
-                        and consecutive_grab_errors < 2
-                    ):
-                        frame = last_good_frame
-                    elif capturer.backend == "dxgi" and (
-                        consecutive_grab_errors >= 2 or stale_elapsed > 2.0
-                    ):
-                        capturer.close()
-                        capturer = self._capturer_factory(False)
-                        prev_backend = capturer.backend
-                        capture_recoveries += 1
-                        consecutive_grab_errors = 0
-                        journal.log_event(
-                            "CAPTURE_FAILOVER_MSS",
-                            {"reason": "stale_or_repeated_error", "recoveries": capture_recoveries},
-                            state=self.fsm.state.value,
-                        )
-                        try:
-                            frame = capturer.grab(region=self.window_rect)
-                            if frame is not None:
-                                last_good_frame = frame
-                                last_good_frame_ts = now
-                        except Exception:
-                            frame = None
-                    elif last_good_frame is not None and stale_elapsed <= 2.0:
-                        frame = last_good_frame
-
-                # 2. Live OCR: read-only jackpot banner + auto-sync bankroll -> RTT & CUSUM.
+                # 2. Live OCR: read-only jackpot banner + auto-sync Entries -> multi-shot ledger, RTT, CUSUM.
                 if frame is not None:
                     if self.jackpot_ocr_enabled:
                         jp_read = jackpot_reader.read_frame(frame, jp_roi_local, timestamp=now)
@@ -509,6 +639,7 @@ class ContinuousSessionRunner:
                     if self.auto_sync_balance:
                         bal_read = ocr.read_frame(frame, bal_roi_local, timestamp=now)
                         if bal_read.is_valid and bal_read.value is not None:
+                            ocr_valid_reads += 1
                             new_bal = float(bal_read.value)
                             journal.log_balance_read(
                                 source="balance_ocr",
@@ -518,20 +649,54 @@ class ContinuousSessionRunner:
                                 runner_up_margin=bal_read.runner_up_margin,
                                 abstained=False,
                             )
-                            if (
-                                last_shot_dispatch_ts is not None
-                                and abs(new_bal - last_balance_before_shot) > 1e-6
-                            ):
-                                rtt_estimator.observe(last_shot_dispatch_ts, now)
-                                payout = max(0.0, new_bal - (last_balance_before_shot - last_shot_stake))
-                                return_ratio = payout / max(last_shot_stake, 1e-6)
-                                cusum.update(return_ratio)
-                                total_wagered += last_shot_stake
+                            settled = pending_ledger.try_settle(new_balance=new_bal, now=now)
+                            if settled is not None:
+                                settled_wager, payout, settled_shots, rtt_ts = settled
+                                if rtt_ts is not None:
+                                    rtt_estimator.observe(rtt_ts, now)
+                                return_ratio = payout / max(settled_wager, 1e-6)
+                                for _ in range(settled_shots):
+                                    cusum.update(return_ratio)
+                                total_wagered += settled_wager
                                 total_returned += payout
-                                last_shot_dispatch_ts = None
                             current_balance = new_bal
+                        else:
+                            ocr_abstained_reads += 1
+                            if (now - last_abstain_log_ts) >= 5.0:
+                                journal.log_balance_read(
+                                    source="balance_ocr",
+                                    value=None,
+                                    raw_text=bal_read.raw_text,
+                                    confidence=bal_read.confidence,
+                                    runner_up_margin=bal_read.runner_up_margin,
+                                    abstained=True,
+                                    abstain_reason=bal_read.abstain_reason,
+                                )
+                                last_abstain_log_ts = now
 
-                # 3. Periodic 10-second cusum_history persistence.
+                    # 3. Continuous 30 FPS target tracking on every fresh frame (never gated by shot cadence!).
+                    if is_fresh_frame or cap_state.last_fresh_frame_id != last_detected_frame_id:
+                        targets_local = detector.detect(frame, pf_roi_local, timestamp=now)
+                        latest_targets_screen = [
+                            TargetState(
+                                t.target_id,
+                                t.x + win_origin[0],
+                                t.y + win_origin[1],
+                                t.vx,
+                                t.vy,
+                                t.ev_score,
+                                width=t.width,
+                                height=t.height,
+                                confidence=t.confidence,
+                                timestamp=t.timestamp,
+                                track_age_frames=t.track_age_frames,
+                                ricochet_bounces=t.ricochet_bounces,
+                            )
+                            for t in targets_local
+                        ]
+                        last_detected_frame_id = cap_state.last_fresh_frame_id
+
+                # 4. Periodic 10-second cusum_history persistence.
                 if (now - last_cusum_log_ts) >= 10.0:
                     c_pos, c_neg = cusum.snapshot()
                     history.log_cusum(
@@ -549,7 +714,7 @@ class ContinuousSessionRunner:
                     )
                     last_cusum_log_ts = now
 
-                # 4. Active regime, adaptive controller, RL advisor, and budget risk check.
+                # 5. Active regime, adaptive controller, RL advisor, and budget risk check.
                 active_phase = (
                     cusum.phase if cusum.sample_count >= cusum.min_samples else preplay_report.phase
                 )
@@ -598,18 +763,20 @@ class ContinuousSessionRunner:
                     )
                     break
 
-                # 5. Human pacing check (automatic micro-pauses, cold cooldowns, full breaks).
+                # 6. Human pacing check (automatic micro-pauses, cold cooldowns, full breaks).
                 pace = pacing.evaluate(adj.shot_interval_ms, now=now)
                 if pace.should_rest:
                     if self.fsm.state == SessionState.Firing:
                         self.fsm.transition(SessionState.Armed, f"Resting: {pace.reason}")
+                    iter_ms = (time.monotonic() - iter_start) * 1000.0
+                    ema_loop_ms = iter_ms if ema_loop_ms == 0.0 else (0.8 * ema_loop_ms + 0.2 * iter_ms)
                     self._publish_snapshot(
                         LiveStatusSnapshot(
                             state=self.fsm.state.value,
                             mode=last_mode,
                             break_remaining_s=pace.rest_remaining_s,
                             break_reason=pace.reason,
-                            backend=capturer.backend,
+                            backend=cap_state.capturer.backend,
                             rtt_ms=rtt_estimator.estimate_ms,
                             param_generation=self.learned_generation,
                             anchor_balance=self.anchor_balance,
@@ -624,35 +791,21 @@ class ContinuousSessionRunner:
                             jackpot_peak=jackpot_reader.peak_value,
                             seat_index=self.boxes.seat_index,
                             shots_fired=shots_fired,
-                            capture_recoveries=capture_recoveries,
+                            capture_recoveries=cap_state.capture_recoveries,
                             status_message=f"Pacing rest ({pace.reason}: {pace.rest_remaining_s:.1f}s)",
+                            loop_ms=round(ema_loop_ms, 2),
+                            ocr_valid_reads=ocr_valid_reads,
+                            ocr_abstained_reads=ocr_abstained_reads,
                         )
                     )
                     self._stop_event.wait(min(0.25, max(0.05, pace.rest_remaining_s)))
                     continue
 
-                # 6. Target detection + 1-bounce ballistics intercept + gated shot emission.
+                # 7. Target selection + 1-bounce ballistics intercept + gated shot emission.
                 status_msg = "Scanning playfield..."
                 if frame is not None and now >= next_shot_allowed_ts:
-                    targets_local = detector.detect(frame, pf_roi_local, timestamp=now)
-                    targets_screen = [
-                        TargetState(
-                            t.target_id,
-                            t.x + win_origin[0],
-                            t.y + win_origin[1],
-                            t.vx,
-                            t.vy,
-                            t.ev_score,
-                            width=t.width,
-                            height=t.height,
-                            confidence=t.confidence,
-                            timestamp=t.timestamp,
-                            track_age_frames=t.track_age_frames,
-                        )
-                        for t in targets_local
-                    ]
                     chosen = self._select_best_target(
-                        targets_screen,
+                        latest_targets_screen,
                         float(turret_origin[0]),
                         float(turret_origin[1]),
                         min_ev_threshold=adj.min_ev_threshold,
@@ -682,9 +835,11 @@ class ContinuousSessionRunner:
                             fired = True if self.dry_run else self._click_fn(aim.x, aim.y)
                             if fired:
                                 shots_fired += 1
-                                last_shot_dispatch_ts = now
-                                last_shot_stake = budget_decision.stake
-                                last_balance_before_shot = current_balance
+                                pending_ledger.record_dispatch(
+                                    ts=now,
+                                    stake=budget_decision.stake,
+                                    balance_before=current_balance,
+                                )
                                 pacing.record_shot(is_cold=(active_phase == "COLD"))
                                 next_shot_allowed_ts = now + (pace.jittered_interval_ms / 1000.0)
                                 journal.log_shot(
@@ -704,13 +859,17 @@ class ContinuousSessionRunner:
                 elif frame is None:
                     status_msg = "Awaiting capture frame..."
 
+                iter_elapsed = time.monotonic() - iter_start
+                iter_ms = iter_elapsed * 1000.0
+                ema_loop_ms = iter_ms if ema_loop_ms == 0.0 else (0.8 * ema_loop_ms + 0.2 * iter_ms)
+
                 self._publish_snapshot(
                     LiveStatusSnapshot(
                         state=self.fsm.state.value,
                         mode=last_mode,
                         break_remaining_s=0.0,
                         break_reason="",
-                        backend=capturer.backend,
+                        backend=cap_state.capturer.backend,
                         rtt_ms=rtt_estimator.estimate_ms,
                         param_generation=self.learned_generation,
                         anchor_balance=self.anchor_balance,
@@ -725,11 +884,26 @@ class ContinuousSessionRunner:
                         jackpot_peak=jackpot_reader.peak_value,
                         seat_index=self.boxes.seat_index,
                         shots_fired=shots_fired,
-                        capture_recoveries=capture_recoveries,
+                        capture_recoveries=cap_state.capture_recoveries,
                         status_message=status_msg,
+                        loop_ms=round(ema_loop_ms, 2),
+                        ocr_valid_reads=ocr_valid_reads,
+                        ocr_abstained_reads=ocr_abstained_reads,
                     )
                 )
-                self._stop_event.wait(0.03)
+                remaining_sleep = max(0.002, TARGET_LOOP_PERIOD_S - iter_elapsed)
+                self._stop_event.wait(remaining_sleep)
+        except Exception as exc:
+            stop_reason = f"WORKER_ERROR:{type(exc).__name__}"
+            self.fsm.refuse(stop_reason)
+            try:
+                journal.log_event(
+                    "WORKER_ERROR",
+                    {"error_type": type(exc).__name__, "message": str(exc)},
+                    state=self.fsm.state.value,
+                )
+            except Exception:
+                pass
         finally:
             if self._stop_reason_override is not None and stop_reason == "MANUAL_STOP":
                 stop_reason = self._stop_reason_override
@@ -767,13 +941,17 @@ class ContinuousSessionRunner:
                     shots_fired=shots_fired,
                     final_phase=cusum.phase,
                     jackpot_peak=jackpot_reader.peak_value,
-                    capture_recoveries=capture_recoveries,
+                    capture_recoveries=cap_state.capture_recoveries,
                 )
             except Exception:
                 pass
 
             # Always write concise 1-page post-session debrief.
             try:
+                perf_note = (
+                    f"Loop EMA: {ema_loop_ms:.2f} ms | "
+                    f"OCR valid/abstained: {ocr_valid_reads}/{ocr_abstained_reads}"
+                )
                 write_session_debrief(
                     self.debrief_path,
                     tree_sha256=self.tree_sha256,
@@ -787,7 +965,8 @@ class ContinuousSessionRunner:
                     shots_fired=shots_fired,
                     qsum_phase=cusum.phase,
                     jackpot_ocr_peak=jackpot_reader.peak_value,
-                    capture_recoveries=capture_recoveries,
+                    capture_recoveries=cap_state.capture_recoveries,
+                    notes=perf_note,
                 )
             except Exception:
                 pass
@@ -815,7 +994,7 @@ class ContinuousSessionRunner:
                 except Exception:
                     pass
 
-            capturer.close()
+            cap_state.capturer.close()
             journal.close()
             history.close()
 
@@ -825,7 +1004,7 @@ class ContinuousSessionRunner:
                     mode=last_mode,
                     break_remaining_s=0.0,
                     break_reason="",
-                    backend=capturer.backend,
+                    backend=cap_state.capturer.backend,
                     rtt_ms=rtt_estimator.estimate_ms,
                     param_generation=self.learned_generation,
                     anchor_balance=self.anchor_balance,
@@ -840,8 +1019,11 @@ class ContinuousSessionRunner:
                     jackpot_peak=jackpot_reader.peak_value,
                     seat_index=self.boxes.seat_index,
                     shots_fired=shots_fired,
-                    capture_recoveries=capture_recoveries,
+                    capture_recoveries=cap_state.capture_recoveries,
                     stop_reason=stop_reason,
                     status_message=f"Stopped ({stop_reason})",
+                    loop_ms=round(ema_loop_ms, 2),
+                    ocr_valid_reads=ocr_valid_reads,
+                    ocr_abstained_reads=ocr_abstained_reads,
                 )
             )

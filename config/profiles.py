@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any
 
 
@@ -294,7 +296,9 @@ def save_learned_params(
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path = target.with_name(
+        f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
 
     payload = {
         "generation": generation,
@@ -302,10 +306,28 @@ def save_learned_params(
     }
     serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
-    with open(tmp_path, "w", encoding="utf-8") as handle:
-        handle.write(serialized)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-    os.replace(tmp_path, target)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        last_err: PermissionError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, target)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     return target

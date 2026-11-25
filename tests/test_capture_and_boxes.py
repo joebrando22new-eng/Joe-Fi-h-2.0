@@ -54,9 +54,8 @@ def test_get_system_dpi_scale_non_windows() -> None:
 
 
 def test_frame_capturer_mss_live_grab_and_close() -> None:
-    capturer = FrameCapturer(use_dxgi=True)
-    if sys.platform != "win32":
-        assert capturer.backend == "mss"
+    capturer = FrameCapturer(use_dxgi=(sys.platform != "win32"))
+    assert capturer.backend == "mss"
     frame = capturer.grab(region=(0, 0, 64, 32))
     assert frame is not None
     assert frame.shape == (32, 64, 3)

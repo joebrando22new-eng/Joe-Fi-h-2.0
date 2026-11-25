@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from budget.policy import BudgetPolicyEngine
 from capture.dxgi import FrameCapturer, get_system_dpi_scale
-from config.profiles import load_learned_params
+from config.profiles import find_profile_by_fingerprint, load_learned_params
 from harness.types import JoeFishConfig, SessionState
 from policy.cusum import PageHinkleyCusum
 from predict.ballistics import BallisticsSolver, RollingRttEstimator
@@ -121,11 +121,13 @@ class JoeFishRuntime:
             drift_slack=cusum_slack,
             min_samples=self.config.cusum_min_samples,
         )
+        matched_profile = find_profile_by_fingerprint(self.config.table_fingerprint)
         self.budget: BudgetPolicyEngine = BudgetPolicyEngine(
             anchor_balance=self.anchor_balance,
             base_bet=self.config.base_bet,
             target_profit=self.config.target_profit,
             max_drawdown_percent=self.config.max_drawdown_percent,
+            allowed_bets=matched_profile.allowed_bets if matched_profile is not None else None,
         )
 
         # Progress FSM through verified startup sequence into Armed.

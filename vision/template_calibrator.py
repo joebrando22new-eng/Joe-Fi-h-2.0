@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -128,21 +130,18 @@ def segment_glyphs(mask: np.ndarray) -> list[SegmentedGlyph]:
         return []
 
     col_active = bool_mask.any(axis=0)
-    runs: list[tuple[int, int]] = []
-    in_run = False
-    start = 0
-    for x, active in enumerate(col_active):
-        if active and not in_run:
-            start = x
-            in_run = True
-        elif not active and in_run:
-            runs.append((start, x))
-            in_run = False
-    if in_run:
-        runs.append((start, len(col_active)))
+    padded = np.empty(col_active.size + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = col_active
+    padded[-1] = 0
+    edges = np.diff(padded)
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1)
 
     raw_slices: list[tuple[int, int, int, int, int]] = []
-    for x1, x2 in runs:
+    for x1_np, x2_np in zip(starts, ends):
+        x1 = int(x1_np)
+        x2 = int(x2_np)
         sub = bool_mask[:, x1:x2]
         if int(sub.sum()) < 2:
             continue
@@ -158,6 +157,8 @@ def segment_glyphs(mask: np.ndarray) -> list[SegmentedGlyph]:
         return []
 
     max_glyph_height = max(gh for _, _, _, _, gh in raw_slices)
+    if max_glyph_height < 4:
+        return []
     mask_h = bool_mask.shape[0]
 
     glyphs: list[SegmentedGlyph] = []
@@ -225,7 +226,13 @@ class DigitTemplateCalibrator:
         self.max_per_digit: int = int(max_per_digit)
         self._mask_fn: Callable[[np.ndarray], np.ndarray] = mask_fn
         self._templates: dict[str, list[np.ndarray]] = {d: [] for d in DIGITS}
+        self._version: int = 0
         self._load_existing()
+
+    @property
+    def version(self) -> int:
+        """Monotonic revision counter incremented whenever template bank contents change."""
+        return self._version
 
     def _load_existing(self) -> None:
         resolved = _resolve_read_path(self.path)
@@ -252,6 +259,7 @@ class DigitTemplateCalibrator:
                 if arr.shape == (GLYPH_HEIGHT, GLYPH_WIDTH) and np.all(np.isfinite(arr)):
                     loaded.append(arr)
             self._templates[digit] = loaded
+        self._version += 1
 
     def get_templates(self) -> dict[str, list[np.ndarray]]:
         """Return shallow copy of stored normalized 16x12 templates per digit."""
@@ -274,9 +282,11 @@ class DigitTemplateCalibrator:
         }
 
     def save(self) -> Path:
-        """Atomically persist templates via sibling .tmp + os.fsync() + os.replace()."""
+        """Atomically persist templates via unique sibling .tmp + os.fsync() + retryable os.replace()."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_name(f"{self.path.name}.tmp")
+        tmp_path = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
 
         payload = {
             "shape": [GLYPH_HEIGHT, GLYPH_WIDTH],
@@ -293,7 +303,18 @@ class DigitTemplateCalibrator:
                 handle.write(serialized)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
+            last_err: PermissionError | None = None
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, self.path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        time.sleep(0.015 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
         except Exception:
             if tmp_path.exists():
                 try:
@@ -338,5 +359,6 @@ class DigitTemplateCalibrator:
             if len(bucket) > self.max_per_digit:
                 del bucket[: len(bucket) - self.max_per_digit]
 
+        self._version += 1
         self.save()
         return len(cleaned)

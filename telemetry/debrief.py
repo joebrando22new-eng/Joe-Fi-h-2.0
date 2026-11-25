@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import threading
+import time
 
 
 def _format_money(value: float | None, *, signed: bool = False) -> str:
@@ -83,13 +85,26 @@ def write_session_debrief(
     lines.append("")
     content = "\n".join(lines)
 
-    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path = target.with_name(
+        f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     try:
         with open(tmp_path, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        last_err: PermissionError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, target)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         if tmp_path.exists():
             try:

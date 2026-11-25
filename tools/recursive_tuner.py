@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import random
+import threading
+import time
 from typing import Any, Callable, Mapping
 
 
@@ -108,7 +110,9 @@ def _load_champion(path: Path) -> tuple[int, dict[str, float]]:
 def _save_champion_atomic(path: Path, generation: int, params: Mapping[str, float]) -> Path:
     validated = _validate_and_clamp_params(params)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     payload = {
         "generation": int(generation),
         "params": validated,
@@ -119,7 +123,18 @@ def _save_champion_atomic(path: Path, generation: int, params: Mapping[str, floa
             handle.write(serialized)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        last_err: PermissionError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.015 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         if tmp_path.exists():
             try:

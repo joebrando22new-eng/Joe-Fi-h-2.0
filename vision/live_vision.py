@@ -71,6 +71,9 @@ class LiveGoldChannelOcr:
         self.onnx_classifier: OnnxDigitClassifier | None = onnx_classifier
         self.neural_enabled: bool = bool(neural_enabled)
         self._mask_fn: Callable[[np.ndarray], np.ndarray] = mask_fn
+        self._cached_version: int = -1
+        self._cached_matrix: np.ndarray | None = None
+        self._cached_digit_slices: list[tuple[str, int, int]] = []
 
     def _active_templates(self) -> dict[str, list[np.ndarray]]:
         if self._calibrator is not None:
@@ -78,6 +81,40 @@ class LiveGoldChannelOcr:
         if self._static_templates is not None:
             return self._static_templates
         return {}
+
+    def _ensure_template_matrix(self) -> tuple[np.ndarray | None, list[tuple[str, int, int]]]:
+        """Return cached (192, N) float32 zero-mean unit-norm template matrix and digit spans."""
+        current_ver = self._calibrator.version if self._calibrator is not None else 0
+        if self._cached_version == current_ver:
+            return self._cached_matrix, self._cached_digit_slices
+
+        template_bank = self._active_templates()
+        cols: list[np.ndarray] = []
+        slices: list[tuple[str, int, int]] = []
+        cursor = 0
+        for digit in DIGITS:
+            samples = template_bank.get(digit)
+            if not samples:
+                continue
+            start = cursor
+            for tmpl in samples:
+                flat = np.asarray(tmpl, dtype=np.float32).reshape(-1)
+                if flat.size != 192:
+                    continue
+                centered = flat - float(flat.mean())
+                norm = float(np.linalg.norm(centered))
+                if norm > 1e-8:
+                    cols.append(centered / norm)
+                else:
+                    cols.append(np.zeros(192, dtype=np.float32))
+                cursor += 1
+            if cursor > start:
+                slices.append((digit, start, cursor))
+
+        self._cached_matrix = np.stack(cols, axis=1).astype(np.float32, copy=False) if cols else None
+        self._cached_digit_slices = slices
+        self._cached_version = current_ver
+        return self._cached_matrix, self._cached_digit_slices
 
     def _score_glyph_ncc(
         self,
@@ -108,9 +145,8 @@ class LiveGoldChannelOcr:
         if not glyphs:
             return self.balance_reader.evaluate_digits([], timestamp=ts, source=source)
 
-        template_bank = self._active_templates()
-        populated_digits = [d for d in DIGITS if template_bank.get(d)]
-        if not populated_digits:
+        tmpl_matrix, digit_slices = self._ensure_template_matrix()
+        if tmpl_matrix is None or not digit_slices:
             return BalanceRead(
                 value=None,
                 raw_text="",
@@ -123,6 +159,29 @@ class LiveGoldChannelOcr:
                 source=source,
             )
 
+        if len(digit_slices) < 2:
+            return BalanceRead(
+                value=None,
+                raw_text="",
+                confidence=0.0,
+                runner_up_margin=0.0,
+                abstained=True,
+                abstain_reason="insufficient_template_classes",
+                has_decimal=False,
+                timestamp=ts,
+                source=source,
+            )
+
+        # Vectorized zero-mean unit-norm batch GEMM: (num_glyphs, 192) @ (192, num_templates)
+        g_mat = np.stack([g.patch_16x12.reshape(192) for g in glyphs], axis=0).astype(
+            np.float32, copy=False
+        )
+        g_centered = g_mat - g_mat.mean(axis=1, keepdims=True)
+        g_norms = np.linalg.norm(g_centered, axis=1, keepdims=True)
+        safe_norms = np.where(g_norms > 1e-8, g_norms, 1.0)
+        g_unit = np.where(g_norms > 1e-8, g_centered / safe_norms, 0.0)
+        ncc_all = np.clip(g_unit @ tmpl_matrix, 0.0, 1.0)
+
         enforce_neural = (
             self.neural_enabled
             and self.onnx_classifier is not None
@@ -131,24 +190,20 @@ class LiveGoldChannelOcr:
 
         digit_scores: list[DigitScore] = []
         raw_chars: list[str] = []
-        for glyph in glyphs:
-            ncc_map = self._score_glyph_ncc(glyph.patch_16x12, template_bank)
-            if len(ncc_map) < 2:
-                return BalanceRead(
-                    value=None,
-                    raw_text="".join(raw_chars),
-                    confidence=0.0,
-                    runner_up_margin=0.0,
-                    abstained=True,
-                    abstain_reason="insufficient_template_classes",
-                    has_decimal=False,
-                    timestamp=ts,
-                    source=source,
-                )
+        for row_idx, glyph in enumerate(glyphs):
+            row_scores = ncc_all[row_idx]
+            best_digit = ""
+            best_score = -1.0
+            runner_up_score = -1.0
+            for digit, start, end in digit_slices:
+                score = float(row_scores[start:end].max())
+                if score > best_score:
+                    runner_up_score = best_score
+                    best_score = score
+                    best_digit = digit
+                elif score > runner_up_score:
+                    runner_up_score = score
 
-            ranked = sorted(ncc_map.items(), key=lambda item: item[1], reverse=True)
-            best_digit, best_score = ranked[0]
-            runner_up_score = ranked[1][1]
             raw_chars.append(best_digit)
 
             if enforce_neural and self.onnx_classifier is not None:
@@ -328,50 +383,73 @@ class MotionTargetDetector:
             | padded[2:, 2:]
         )
 
-        active_coords = np.argwhere(motion)
-        visited = np.zeros((dh, dw), dtype=bool)
+        # O(active_pixels) sparse flat-index BFS: avoids allocating dense 40k-cell Python grids.
+        flat_diff = diff.ravel()
+        m_idx = np.flatnonzero(motion)
+        motion_vals: dict[int, float] = dict(zip(m_idx.tolist(), flat_diff[m_idx].tolist()))
+        unvisited: set[int] = set(np.flatnonzero(bridged).tolist())
+
         blobs: list[tuple[float, float, float, float, float, float]] = []
         ds = float(self.downsample)
+        grid_size = dh * dw
+        dw_minus_1 = dw - 1
 
-        for start_r, start_c in active_coords:
-            sr = int(start_r)
-            sc = int(start_c)
-            if visited[sr, sc]:
+        for start_idx in m_idx.tolist():
+            if start_idx not in unvisited:
                 continue
-            visited[sr, sc] = True
-            queue: deque[tuple[int, int]] = deque([(sr, sc)])
-            rows: list[int] = []
-            cols: list[int] = []
+            unvisited.remove(start_idx)
+            queue: deque[int] = deque([start_idx])
+            count = 0
+            r_sum = 0
+            c_sum = 0
+            min_r = dh
+            max_r = -1
+            min_c = dw
+            max_c = -1
             intensity_sum = 0.0
 
             while queue:
-                r, c = queue.popleft()
-                if motion[r, c]:
-                    rows.append(r)
-                    cols.append(c)
-                    intensity_sum += float(diff[r, c])
+                idx = queue.popleft()
+                val = motion_vals.get(idx)
+                r, c = divmod(idx, dw)
+                if val is not None:
+                    count += 1
+                    r_sum += r
+                    c_sum += c
+                    if r < min_r:
+                        min_r = r
+                    if r > max_r:
+                        max_r = r
+                    if c < min_c:
+                        min_c = c
+                    if c > max_c:
+                        max_c = c
+                    intensity_sum += val
 
-                if r > 0 and bridged[r - 1, c] and not visited[r - 1, c]:
-                    visited[r - 1, c] = True
-                    queue.append((r - 1, c))
-                if r + 1 < dh and bridged[r + 1, c] and not visited[r + 1, c]:
-                    visited[r + 1, c] = True
-                    queue.append((r + 1, c))
-                if c > 0 and bridged[r, c - 1] and not visited[r, c - 1]:
-                    visited[r, c - 1] = True
-                    queue.append((r, c - 1))
-                if c + 1 < dw and bridged[r, c + 1] and not visited[r, c + 1]:
-                    visited[r, c + 1] = True
-                    queue.append((r, c + 1))
+                up = idx - dw
+                if up >= 0 and up in unvisited:
+                    unvisited.remove(up)
+                    queue.append(up)
+                dn = idx + dw
+                if dn < grid_size and dn in unvisited:
+                    unvisited.remove(dn)
+                    queue.append(dn)
+                if c > 0:
+                    lt = idx - 1
+                    if lt in unvisited:
+                        unvisited.remove(lt)
+                        queue.append(lt)
+                if c < dw_minus_1:
+                    rt = idx + 1
+                    if rt in unvisited:
+                        unvisited.remove(rt)
+                        queue.append(rt)
 
-            count = len(rows)
             if count < self.min_blob_pixels:
                 continue
 
-            min_r, max_r = min(rows), max(rows)
-            min_c, max_c = min(cols), max(cols)
-            mean_r = sum(rows) / float(count)
-            mean_c = sum(cols) / float(count)
+            mean_r = r_sum / float(count)
+            mean_c = c_sum / float(count)
 
             x = origin_x + (mean_c + 0.5) * ds
             y = origin_y + (mean_r + 0.5) * ds
@@ -399,11 +477,13 @@ class MotionTargetDetector:
         if crop.size == 0:
             return []
 
-        b = crop[:, :, 0].astype(np.float32)
-        g = crop[:, :, 1].astype(np.float32)
-        r = crop[:, :, 2].astype(np.float32)
-        gray = 0.114 * b + 0.587 * g + 0.299 * r
-        down = gray[:: self.downsample, :: self.downsample]
+        # Downsample BEFORE float32 grayscale conversion (16x less CPU & RAM at downsample=4).
+        crop_ds = crop[:: self.downsample, :: self.downsample]
+        down = (
+            0.114 * crop_ds[:, :, 0].astype(np.float32)
+            + 0.587 * crop_ds[:, :, 1].astype(np.float32)
+            + 0.299 * crop_ds[:, :, 2].astype(np.float32)
+        )
 
         if (
             self._prev_gray is None

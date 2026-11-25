@@ -1013,7 +1013,7 @@ class JoeFishApp:
         )
         lines = [
             f"STATE: {s.state:<10} | MODE: {s.mode:<9} | BREAK: {brk}",
-            f"BACKEND: {s.backend:<6} | RTT: {s.rtt_ms:5.1f}ms  | PARAM GEN: Gen {s.param_generation}",
+            f"BACKEND: {s.backend:<4} | RTT: {s.rtt_ms:5.1f}ms | LOOP: {s.loop_ms:4.1f}ms | PARAM GEN: Gen {s.param_generation}",
             f"BAL/GOAL: {s.current_balance:7.1f} / {s.goal_balance:7.1f}  | STAKE/CAD: {s.stake:5.2f} / {s.cadence_ms:4.0f}ms",
             f"Q-SUM: {s.preplay_phase} -> {s.live_qsum_phase} (x{s.cusum_multiplier:.2f}) | JACKPOT: {jp}",
             f"SEAT: #{s.seat_index} ({SEAT_LABELS.get(s.seat_index, '')}) | SHOTS: {s.shots_fired:<5} | RECOVERIES: {s.capture_recoveries}",

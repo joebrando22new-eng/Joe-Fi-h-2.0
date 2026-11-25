@@ -1,0 +1,77 @@
+name: Build Windows JoeFish.exe
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test & Build Windows x64 JoeFish.exe
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies (including DXGI GPU capture & PyInstaller)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,gpu]"
+
+      - name: Run full verification suite on Windows
+        run: |
+          python -m pytest -v
+
+      - name: Build single-file Windows JoeFish.exe via PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm tools/joefish.spec
+          if (-not (Test-Path "dist\JoeFish.exe")) {
+            throw "Expected dist\JoeFish.exe was not produced!"
+          }
+          $item = Get-Item "dist\JoeFish.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $item.FullName).Hash.ToLowerInvariant()
+          "$hash  JoeFish.exe" | Set-Content -Encoding ascii "dist\SHA256SUMS.txt"
+          Write-Host "Built $($item.FullName) ($([math]::Round($item.Length / 1MB, 2)) MB) SHA256=$hash"
+
+      - name: Upload Windows JoeFish.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JoeFish-Windows-x64
+          path: |
+            dist/JoeFish.exe
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish direct-download Windows Release (latest-windows)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME } else { "latest-windows" }
+          $shaShort = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = "Automated Windows x64 single-file build of JoeFish 2.0 from commit ``$shaShort``.`n`nDownload **JoeFish.exe** directly to your Windows Desktop and double-click to launch."
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist/JoeFish.exe" "dist/SHA256SUMS.txt" --clobber
+            gh release edit $tag --notes $notes
+          } else {
+            gh release create $tag "dist/JoeFish.exe" "dist/SHA256SUMS.txt" `
+              --title "JoeFish 2.0 Windows ($tag)" `
+              --notes $notes
+          }
