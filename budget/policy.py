@@ -78,11 +78,17 @@ class BudgetPolicyEngine:
         target_profit: float = 1000.0,
         max_drawdown_percent: float = 100.0,
         allowed_bets: Sequence[float] | None = None,
+        *,
+        enforce_guardrails: bool = False,
+        hard_stop_loss_balance: float | None = None,
+        trailing_activation_balance: float | None = None,
+        trailing_drop_percent: float = 20.0,
     ) -> None:
         anchor = _validate_finite("anchor_balance", anchor_balance)
         bet = _validate_finite("base_bet", base_bet)
         profit = _validate_finite("target_profit", target_profit)
         max_dd = _validate_finite("max_drawdown_percent", max_drawdown_percent)
+        trailing_drop = _validate_finite("trailing_drop_percent", trailing_drop_percent)
 
         if anchor < 0.0:
             raise ValueError(f"anchor_balance must be >= 0, got {anchor}")
@@ -92,6 +98,24 @@ class BudgetPolicyEngine:
             raise ValueError(f"target_profit must be > 0, got {profit}")
         if max_dd <= 0.0 or max_dd > 100.0:
             raise ValueError(f"max_drawdown_percent must be in (0, 100], got {max_dd}")
+        if trailing_drop <= 0.0 or trailing_drop > 100.0:
+            raise ValueError(f"trailing_drop_percent must be in (0, 100], got {trailing_drop}")
+
+        hard_stop: float | None = None
+        if hard_stop_loss_balance is not None:
+            hard_stop = _validate_finite("hard_stop_loss_balance", hard_stop_loss_balance)
+            if hard_stop < 0.0:
+                raise ValueError(f"hard_stop_loss_balance must be >= 0, got {hard_stop}")
+
+        trailing_act: float | None = None
+        if trailing_activation_balance is not None:
+            trailing_act = _validate_finite(
+                "trailing_activation_balance", trailing_activation_balance
+            )
+            if trailing_act <= 0.0:
+                raise ValueError(
+                    f"trailing_activation_balance must be > 0, got {trailing_act}"
+                )
 
         raw_steps = DEFAULT_ALLOWED_BETS if allowed_bets is None else allowed_bets
         cleaned_steps = tuple(
@@ -116,6 +140,15 @@ class BudgetPolicyEngine:
         self.target_profit: float = profit
         self.max_drawdown_percent: float = max_dd
         self.allowed_bets: tuple[float, ...] = cleaned_steps
+        self.enforce_guardrails: bool = bool(enforce_guardrails)
+        self.hard_stop_loss_balance: float | None = hard_stop
+        self.trailing_activation_balance: float | None = trailing_act
+        self.trailing_drop_percent: float = trailing_drop
+        self.trailing_floor_armed: bool = bool(
+            self.enforce_guardrails
+            and self.trailing_activation_balance is not None
+            and self.peak_balance >= self.trailing_activation_balance
+        )
 
     @property
     def net_profit(self) -> float:
@@ -130,6 +163,13 @@ class BudgetPolicyEngine:
         drop = max(0.0, self.peak_balance - self.current_balance)
         return (drop / self.peak_balance) * 100.0
 
+    @property
+    def trailing_profit_floor(self) -> float | None:
+        """Active trailing profit floor balance once armed, or None when inactive/disabled."""
+        if not self.enforce_guardrails or not self.trailing_floor_armed:
+            return None
+        return self.peak_balance * (1.0 - self.trailing_drop_percent / 100.0)
+
     @staticmethod
     def clamp_cusum_multiplier(cusum_multiplier: float) -> float:
         """Clamp a plain float CUSUM stake multiplier to [0.5, 1.5]."""
@@ -140,6 +180,9 @@ class BudgetPolicyEngine:
         self,
         current_balance: float,
         cusum_multiplier: float = 1.0,
+        *,
+        desired_bet: float | None = None,
+        allow_zero_cost: bool = False,
     ) -> BudgetDecision:
         """Evaluate current balance and return a fail-closed ``BudgetDecision`` with discrete bet."""
         if isinstance(current_balance, bool) or not isinstance(current_balance, (int, float)):
@@ -152,6 +195,14 @@ class BudgetPolicyEngine:
         if bal > self.peak_balance:
             self.peak_balance = bal
 
+        # Arm trailing profit floor once peak_balance crosses activation threshold.
+        if (
+            self.enforce_guardrails
+            and self.trailing_activation_balance is not None
+            and round(self.peak_balance, 9) >= self.trailing_activation_balance
+        ):
+            self.trailing_floor_armed = True
+
         # 1. Halt on target profit relative to anchor_balance.
         if round(bal - self.anchor_balance, 9) >= self.target_profit:
             return BudgetDecision(
@@ -160,7 +211,26 @@ class BudgetPolicyEngine:
                 reason="TARGET_PROFIT_REACHED",
             )
 
-        # 2. Halt on drawdown relative to separately tracked peak_balance.
+        # 2. Optional hard stop-loss & 20% trailing profit floor guardrails.
+        if self.enforce_guardrails:
+            if (
+                self.hard_stop_loss_balance is not None
+                and round(bal, 9) <= self.hard_stop_loss_balance
+            ):
+                return BudgetDecision(
+                    allow_fire=False,
+                    stake=0.0,
+                    reason="HARD_STOP_LOSS_BREACHED",
+                )
+            active_floor = self.trailing_profit_floor
+            if active_floor is not None and round(bal, 9) <= round(active_floor, 9):
+                return BudgetDecision(
+                    allow_fire=False,
+                    stake=0.0,
+                    reason="TRAILING_PROFIT_FLOOR_HIT",
+                )
+
+        # 3. Halt on drawdown relative to separately tracked peak_balance.
         if self.peak_balance > 0.0:
             dd_pct = ((self.peak_balance - bal) / self.peak_balance) * 100.0
             if round(dd_pct, 9) >= self.max_drawdown_percent:
@@ -170,9 +240,18 @@ class BudgetPolicyEngine:
                     reason="MAX_DRAWDOWN_BREACHED",
                 )
 
-        # 3. Snap desired stake strictly to an affordable discrete turret step.
-        mult = self.clamp_cusum_multiplier(cusum_multiplier)
-        desired_stake = self.base_bet * mult
+        # 4. Free AOE weapon override permits 0.0 cost shots.
+        if allow_zero_cost and (desired_bet is None or float(desired_bet) <= 0.0):
+            return BudgetDecision(allow_fire=True, stake=0.0, reason="FREE_AOE")
+
+        # 5. Snap desired archetype vulture_bet / scaled stake strictly to allowed_bets.
+        if desired_bet is not None:
+            requested = _validate_finite("desired_bet", desired_bet)
+            desired_stake = requested if requested > 0.0 else self.base_bet
+        else:
+            mult = self.clamp_cusum_multiplier(cusum_multiplier)
+            desired_stake = self.base_bet * mult
+
         snapped_stake = snap_to_turret_bet(desired_stake, self.allowed_bets, bal)
         if snapped_stake <= 0.0 or bal + 1e-9 < snapped_stake:
             return BudgetDecision(

@@ -15,6 +15,7 @@ from config.profiles import GameProfile, PLATFORM_PROFILES, load_learned_params
 from harness.hotkey_guard import HotkeyEmergencyGuard
 from harness.live_loop import ContinuousSessionRunner, LiveStatusSnapshot
 from harness.types import JoeFishConfig, SessionState
+from policy.archetypes import UniversalTablePolicy
 from safety.provenance import load_and_verify_config
 from safety.session_fsm import JoeFishSessionFsm
 from vision.box_store import PersistedBoxStore, SavedBoxes
@@ -56,8 +57,8 @@ def enable_windows_dpi_awareness() -> None:
             pass
 
 
-def resolve_config_path(rel_path: str | Path = "config/joefish_v2.json") -> Path:
-    """Resolve config/joefish_v2.json locally, via sys._MEIPASS when frozen, or from repo root."""
+def _resolve_config_path(rel_path: str | Path = "config/joefish_v2.json") -> Path:
+    """Resolve config JSON locally, via sys._MEIPASS when frozen, or from repo root."""
     candidate = Path(rel_path)
     if candidate.is_file() or candidate.is_absolute():
         return candidate
@@ -71,6 +72,9 @@ def resolve_config_path(rel_path: str | Path = "config/joefish_v2.json") -> Path
     if repo_candidate.is_file():
         return repo_candidate
     return candidate
+
+
+resolve_config_path = _resolve_config_path
 
 
 class RoiDragOverlay(tk.Toplevel):
@@ -163,14 +167,19 @@ class JoeFishApp:
         self,
         *,
         config_path: str | Path = "config/joefish_v2.json",
+        universal_tables_path: str | Path = "config/universal_fish_tables.json",
         boxes_path: str | Path = "config/boxes.json",
         templates_path: str | Path = "telemetry/templates/session_templates.json",
         root: tk.Tk | None = None,
     ) -> None:
         enable_windows_dpi_awareness()
 
-        self.config_path: Path = resolve_config_path(config_path)
+        self.config_path: Path = _resolve_config_path(config_path)
+        self.universal_tables_path: Path = _resolve_config_path(universal_tables_path)
         self.config: JoeFishConfig = load_and_verify_config(self.config_path)
+        self.universal_policy: UniversalTablePolicy = UniversalTablePolicy(
+            config_path=self.universal_tables_path
+        )
         self.learned_generation, _ = load_learned_params()
 
         self.box_store: PersistedBoxStore = PersistedBoxStore(boxes_path)
@@ -195,10 +204,11 @@ class JoeFishApp:
         self.root.configure(bg=OUTER_BORDER_BLUE)
         self.root.geometry(self._normal_geometry)
 
+        default_platform = next(iter(PLATFORM_PROFILES.keys()))
         # Runtime settings vars
         self.bankroll_var = tk.StringVar(value="1000")
         self.goal_var = tk.StringVar(value=str(int(1000 + self.config.target_profit)))
-        self.platform_var = tk.StringVar(value="VBlink")
+        self.platform_var = tk.StringVar(value=default_platform)
         self.profile_var = tk.StringVar(value="")
 
         self.max_drawdown_var = tk.StringVar(value=f"{self.config.max_drawdown_percent:.1f}")
@@ -209,9 +219,13 @@ class JoeFishApp:
         self.rl_var = tk.BooleanVar(value=self.config.enable_rl_policy)
         self.dry_run_var = tk.BooleanVar(value=False)
         self.auto_tune_var = tk.BooleanVar(value=False)
+        self.enforce_guardrails_var = tk.BooleanVar(value=self.universal_policy.enforce_guardrails)
 
+        init_profile = PLATFORM_PROFILES[default_platform][0]
+        init_arch = self.universal_policy.classify_table(init_profile.name).short_label
         self._latest_snapshot = LiveStatusSnapshot(
             state=self.fsm.state.value,
+            archetype_label=init_arch,
             backend="dxgi" if (sys.platform == "win32" and self.dxgi_var.get()) else "mss",
             param_generation=self.learned_generation,
             anchor_balance=1000.0,
@@ -622,7 +636,8 @@ class JoeFishApp:
 
     def get_selected_profile(self) -> GameProfile:
         platform = self.platform_var.get()
-        profiles = PLATFORM_PROFILES.get(platform) or PLATFORM_PROFILES["VBlink"]
+        default_platform = next(iter(PLATFORM_PROFILES.keys()))
+        profiles = PLATFORM_PROFILES.get(platform) or PLATFORM_PROFILES[default_platform]
         selected_label = self.profile_var.get()
         for profile in profiles:
             if self._format_profile_label(profile) == selected_label:
@@ -632,11 +647,19 @@ class JoeFishApp:
     def _on_platform_changed(self, _event: tk.Event[tk.Misc]) -> None:
         self._populate_profiles_for_platform(self.platform_var.get())
         prof = self.get_selected_profile()
-        self._set_status_message(f"Profile: {prof.platform} / {prof.room_name} (Bet {prof.default_bet:g})")
+        arch = self.universal_policy.classify_table(prof.name).short_label
+        self._set_status_message(
+            f"Profile: {prof.platform} / {prof.room_name} (Bet {prof.default_bet:g})",
+            archetype_label=arch,
+        )
 
     def _on_profile_changed(self, _event: tk.Event[tk.Misc]) -> None:
         prof = self.get_selected_profile()
-        self._set_status_message(f"Selected: {prof.name} ({prof.room_name})")
+        arch = self.universal_policy.classify_table(prof.name).short_label
+        self._set_status_message(
+            f"Selected: {prof.name} ({prof.room_name})",
+            archetype_label=arch,
+        )
 
     def _cycle_hook(self) -> HookedWindow | None:
         """Hook and cycle candidate target windows prioritized by platform hints."""
@@ -700,7 +723,7 @@ class JoeFishApp:
         dlg.attributes("-topmost", True)
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("430x450+120+100")
+        dlg.geometry("450x485+120+100")
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self._settings_dialog = dlg
 
@@ -765,6 +788,29 @@ class JoeFishApp:
                 font=("Segoe UI", 9),
             )
             cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=4, pady=3)
+
+        self.guardrails_cb = tk.Checkbutton(
+            checks_frame,
+            text="Enforce Hard Stop-Loss & 20% Trailing Profit Floor",
+            variable=self.enforce_guardrails_var,
+            bg=BG_PANEL,
+            fg=FG_PRIMARY,
+            activebackground=BG_PANEL,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_TERMINAL,
+            highlightthickness=0,
+            bd=0,
+            anchor="w",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.guardrails_cb.grid(
+            row=(len(checkbox_specs) + 1) // 2,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            padx=4,
+            pady=(5, 2),
+        )
 
         # Translucent ROI Pickers
         roi_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
@@ -944,6 +990,7 @@ class JoeFishApp:
             anchor_balance=anchor,
             goal_balance=goal,
             config_path=self.config_path,
+            universal_tables_path=self.universal_tables_path,
             profile=profile,
             boxes=self.boxes,
             window_rect=win_rect,
@@ -956,6 +1003,7 @@ class JoeFishApp:
             auto_sync_balance=self.auto_sync_var.get(),
             neural_classifier_enabled=self.neural_var.get(),
             enable_rl_policy=self.rl_var.get(),
+            enforce_guardrails=self.enforce_guardrails_var.get(),
             on_status=self._on_runner_status,
         )
         self.runner.start()
@@ -975,11 +1023,17 @@ class JoeFishApp:
     def _on_runner_status(self, snapshot: LiveStatusSnapshot) -> None:
         self._latest_snapshot = snapshot
 
-    def _set_status_message(self, message: str) -> None:
+    def _set_status_message(
+        self,
+        message: str,
+        *,
+        archetype_label: str | None = None,
+    ) -> None:
         snap = self._latest_snapshot
         self._latest_snapshot = LiveStatusSnapshot(
             state=self.fsm.state.value,
             mode=snap.mode,
+            archetype_label=archetype_label or snap.archetype_label,
             break_remaining_s=snap.break_remaining_s,
             break_reason=snap.break_reason,
             backend=snap.backend,
@@ -1000,6 +1054,9 @@ class JoeFishApp:
             capture_recoveries=snap.capture_recoveries,
             stop_reason=snap.stop_reason,
             status_message=message,
+            loop_ms=snap.loop_ms,
+            ocr_valid_reads=snap.ocr_valid_reads,
+            ocr_abstained_reads=snap.ocr_abstained_reads,
         )
         self._refresh_info_panel()
 
@@ -1012,7 +1069,7 @@ class JoeFishApp:
             else "--"
         )
         lines = [
-            f"STATE: {s.state:<10} | MODE: {s.mode:<9} | BREAK: {brk}",
+            f"STATE: {s.state:<10} | MODE: {s.mode:<9} | ARCH: {s.archetype_label:<8} | BREAK: {brk}",
             f"BACKEND: {s.backend:<4} | RTT: {s.rtt_ms:5.1f}ms | LOOP: {s.loop_ms:4.1f}ms | PARAM GEN: Gen {s.param_generation}",
             f"BAL/GOAL: {s.current_balance:7.1f} / {s.goal_balance:7.1f}  | STAKE/CAD: {s.stake:5.2f} / {s.cadence_ms:4.0f}ms",
             f"Q-SUM: {s.preplay_phase} -> {s.live_qsum_phase} (x{s.cusum_multiplier:.2f}) | JACKPOT: {jp}",

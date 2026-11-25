@@ -11,7 +11,10 @@ a = Analysis(
     ["../harness/app_gui.py"],
     pathex=[".."],
     binaries=[],
-    datas=[("../config/joefish_v2.json", "config")],
+    datas=[
+        ("../config/joefish_v2.json", "config"),
+        ("../config/universal_fish_tables.json", "config"),
+    ],
     hiddenimports=[
         "mss",
         "numpy",
@@ -20,6 +23,7 @@ a = Analysis(
         "tkinter.ttk",
         "config.profiles",
         "capture.window_hook",
+        "policy.archetypes",
     ],
     hookspath=[],
     hooksconfig={},

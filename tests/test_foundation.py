@@ -154,16 +154,17 @@ def test_tree_fingerprint_excludes_ignored_dirs(tmp_path: Path) -> None:
 
 def test_profiles_and_learned_params(tmp_path: Path) -> None:
     expected_platforms = {
-        "VBlink",
+        "VBlink / Dragon Fury",
+        "Ultra Thunder (Ultra Panda)",
         "Golden Dragon",
-        "Game Vault",
-        "Fire Kirin",
         "Orion Stars",
+        "Fire Kirin",
+        "Game Vault",
         "Juwa",
     }
     assert set(PLATFORM_PROFILES.keys()) == expected_platforms
 
-    first_vblink = PLATFORM_PROFILES["VBlink"][0]
+    first_vblink = PLATFORM_PROFILES["VBlink / Dragon Fury"][0]
     assert isinstance(first_vblink, GameProfile)
     assert first_vblink == get_default_profile()
     assert first_vblink.table_fingerprint == "dragon_fury_golden_toad_newbie_bet5"
@@ -177,6 +178,7 @@ def test_profiles_and_learned_params(tmp_path: Path) -> None:
             assert profile.platform == platform
             assert profile.default_bet > 0
             assert len(profile.window_title_hints) > 0
+            assert profile.allowed_bets == (5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0)
 
     missing = tmp_path / "learned_params.json"
     assert load_learned_params(missing) == (0, {})

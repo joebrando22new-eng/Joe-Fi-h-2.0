@@ -19,6 +19,7 @@ from harness.types import JoeFishConfig, SessionState, TargetState
 from harness.wire import resolve_bundled_path
 from input.emit import click_screen
 from policy.adaptive_controller import OnTheFlyAdaptiveController
+from policy.archetypes import EngageObservation, UniversalTablePolicy
 from policy.cusum import PageHinkleyCusum
 from policy.pacing import HumanPacingScheduler
 from policy.preplay_cusum import PrePlayCusumIdentifier
@@ -48,6 +49,7 @@ class LiveStatusSnapshot:
 
     state: str = SessionState.Idle.value
     mode: str = "BALANCED"
+    archetype_label: str = "FARM"
     break_remaining_s: float = 0.0
     break_reason: str = ""
     backend: str = "mss"
@@ -71,6 +73,55 @@ class LiveStatusSnapshot:
     loop_ms: float = 0.0
     ocr_valid_reads: int = 0
     ocr_abstained_reads: int = 0
+
+
+class _CentroidAgeTracker:
+    """Tracks continuous ``seconds_alive`` per target centroid across frames."""
+
+    def __init__(self, match_radius_px: float = 65.0, stale_ttl_s: float = 3.0) -> None:
+        self._match_radius_px: float = float(match_radius_px)
+        self._stale_ttl_s: float = float(stale_ttl_s)
+        # target_id -> (first_seen_ts, last_seen_ts, x, y)
+        self._tracks: dict[int, tuple[float, float, float, float]] = {}
+
+    def update(self, targets: list[TargetState], now: float) -> None:
+        seen_ids: set[int] = set()
+        for t in targets:
+            tid = int(t.target_id)
+            seen_ids.add(tid)
+            existing = self._tracks.get(tid)
+            if existing is not None:
+                self._tracks[tid] = (existing[0], now, float(t.x), float(t.y))
+                continue
+
+            # Inherit first_seen_ts from a nearby centroid if tracker momentarily re-IDed a target.
+            best_first_seen = now
+            best_dist = self._match_radius_px
+            for old_id, (first_ts, last_ts, ox, oy) in self._tracks.items():
+                if old_id in seen_ids or (now - last_ts) > 1.0:
+                    continue
+                dist = math.hypot(float(t.x) - ox, float(t.y) - oy)
+                if dist <= best_dist:
+                    best_dist = dist
+                    best_first_seen = first_ts
+            self._tracks[tid] = (best_first_seen, now, float(t.x), float(t.y))
+
+        stale = [
+            tid
+            for tid, (_, last_ts, _, _) in self._tracks.items()
+            if tid not in seen_ids and (now - last_ts) > self._stale_ttl_s
+        ]
+        for tid in stale:
+            del self._tracks[tid]
+
+    def seconds_alive(self, target_id: int, now: float) -> float:
+        rec = self._tracks.get(int(target_id))
+        if rec is None:
+            return 0.0
+        return max(0.0, float(now) - rec[0])
+
+    def active_ids(self) -> set[int]:
+        return set(self._tracks.keys())
 
 
 class _PendingShotLedger:
@@ -166,6 +217,7 @@ class ContinuousSessionRunner:
         enable_rl_policy: bool | None = None,
         root: str | Path | None = None,
         learned_params_path: str | Path = "config/learned_params.json",
+        universal_tables_path: str | Path = "config/universal_fish_tables.json",
         templates_path: str | Path = "telemetry/templates/session_templates.json",
         boxes_path: str | Path = "config/boxes.json",
         journal_path: str | Path = "telemetry/live_session/session.db",
@@ -179,6 +231,10 @@ class ContinuousSessionRunner:
         detector: Any | None = None,
         max_seconds: float | None = None,
         capture_lost_timeout_s: float = 10.0,
+        enforce_guardrails: bool | None = None,
+        hard_stop_loss_balance: float | None = None,
+        trailing_activation_balance: float | None = None,
+        trailing_drop_percent: float | None = None,
     ) -> None:
         self.root: Path = (
             Path(root).resolve()
@@ -191,6 +247,7 @@ class ContinuousSessionRunner:
 
         self.profile: GameProfile = profile or get_default_profile()
         self.learned_params_path: Path = Path(learned_params_path)
+        self.universal_tables_path: Path = resolve_bundled_path(universal_tables_path)
         self.learned_generation, self.learned_params = load_learned_params(self.learned_params_path)
 
         # Apply profile and UI overrides without touching Tier-1 safety floors.
@@ -236,6 +293,18 @@ class ContinuousSessionRunner:
         self.auto_tune: bool = bool(auto_tune)
         self.max_seconds: float | None = max_seconds
         self.capture_lost_timeout_s: float = max(0.05, float(capture_lost_timeout_s))
+        self.enforce_guardrails: bool | None = (
+            None if enforce_guardrails is None else bool(enforce_guardrails)
+        )
+        self.hard_stop_loss_balance: float | None = (
+            None if hard_stop_loss_balance is None else float(hard_stop_loss_balance)
+        )
+        self.trailing_activation_balance: float | None = (
+            None if trailing_activation_balance is None else float(trailing_activation_balance)
+        )
+        self.trailing_drop_percent: float | None = (
+            None if trailing_drop_percent is None else float(trailing_drop_percent)
+        )
 
         self.templates_path: Path = Path(templates_path)
         self.boxes_path: Path = Path(boxes_path)
@@ -255,12 +324,14 @@ class ContinuousSessionRunner:
         self._injected_ocr: Any | None = ocr
         self._injected_detector: Any | None = detector
 
+        init_arch = UniversalTablePolicy.classify_table(self.profile.name)
         self._stop_event = threading.Event()
         self._stop_reason_override: str | None = None
         self._status_lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._snapshot: LiveStatusSnapshot = LiveStatusSnapshot(
             state=self.fsm.state.value,
+            archetype_label=init_arch.short_label,
             param_generation=self.learned_generation,
             anchor_balance=self.anchor_balance,
             current_balance=self.anchor_balance,
@@ -368,6 +439,25 @@ class ContinuousSessionRunner:
         )
 
     @staticmethod
+    def _rank_targets(
+        targets: list[TargetState],
+        origin_x: float,
+        origin_y: float,
+        *,
+        min_ev_threshold: float,
+        ev_distance_weight: float,
+    ) -> list[TargetState]:
+        scored: list[tuple[float, TargetState]] = []
+        for target in targets:
+            if target.ev_score < min_ev_threshold:
+                continue
+            dist_norm = math.hypot(target.x - origin_x, target.y - origin_y) / 1000.0
+            score = target.ev_score / (1.0 + ev_distance_weight * dist_norm)
+            scored.append((score, target))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored]
+
+    @staticmethod
     def _select_best_target(
         targets: list[TargetState],
         origin_x: float,
@@ -376,17 +466,14 @@ class ContinuousSessionRunner:
         min_ev_threshold: float,
         ev_distance_weight: float,
     ) -> TargetState | None:
-        best: TargetState | None = None
-        best_score = -1.0
-        for target in targets:
-            if target.ev_score < min_ev_threshold:
-                continue
-            dist_norm = math.hypot(target.x - origin_x, target.y - origin_y) / 1000.0
-            score = target.ev_score / (1.0 + ev_distance_weight * dist_norm)
-            if score > best_score:
-                best_score = score
-                best = target
-        return best
+        ranked = ContinuousSessionRunner._rank_targets(
+            targets,
+            origin_x,
+            origin_y,
+            min_ev_threshold=min_ev_threshold,
+            ev_distance_weight=ev_distance_weight,
+        )
+        return ranked[0] if ranked else None
 
     def _capture_with_failover(
         self,
@@ -534,12 +621,55 @@ class ContinuousSessionRunner:
         adaptive = OnTheFlyAdaptiveController()
         pacing = HumanPacingScheduler()
         rl_policy = RlPolicyWrapper(enabled=self.enable_rl_policy)
+        universal_policy = UniversalTablePolicy(config_path=self.universal_tables_path)
+        table_archetype = universal_policy.classify_table(self.profile.name)
+        universal_policy.active_archetype = table_archetype
+
+        enforce_guardrails = (
+            self.enforce_guardrails
+            if self.enforce_guardrails is not None
+            else universal_policy.enforce_guardrails
+        )
+        if self.hard_stop_loss_balance is not None:
+            resolved_hard_stop: float | None = self.hard_stop_loss_balance
+        elif enforce_guardrails:
+            # Preserve exact universal hard stop (1000 Entries for 2000-Entries bankroll),
+            # scaling proportionally when a smaller session starts at/below that absolute floor.
+            if self.anchor_balance > universal_policy.hard_stop_loss_entries:
+                resolved_hard_stop = universal_policy.hard_stop_loss_entries
+            else:
+                ratio = universal_policy.hard_stop_loss_entries / max(
+                    universal_policy.initial_bankroll_entries, 1.0
+                )
+                resolved_hard_stop = round(self.anchor_balance * ratio, 4)
+        else:
+            resolved_hard_stop = None
+
+        resolved_trailing_act = (
+            self.trailing_activation_balance
+            if self.trailing_activation_balance is not None
+            else (
+                universal_policy.trailing_profit_activation_entries
+                if enforce_guardrails
+                else None
+            )
+        )
+        resolved_trailing_drop = (
+            self.trailing_drop_percent
+            if self.trailing_drop_percent is not None
+            else universal_policy.trailing_floor_drop_percent
+        )
+
         budget = BudgetPolicyEngine(
             anchor_balance=self.anchor_balance,
             base_bet=self.base_bet,
             target_profit=self.target_profit,
             max_drawdown_percent=self.max_drawdown_percent,
             allowed_bets=self.profile.allowed_bets,
+            enforce_guardrails=enforce_guardrails,
+            hard_stop_loss_balance=resolved_hard_stop,
+            trailing_activation_balance=resolved_trailing_act,
+            trailing_drop_percent=resolved_trailing_drop,
         )
 
         turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois()
@@ -563,6 +693,8 @@ class ContinuousSessionRunner:
                 "opening_multiplier": preplay_report.opening_multiplier,
                 "qsum_score": preplay_report.qsum_score,
                 "snapshot_count": preplay_report.snapshot_count,
+                "archetype": table_archetype.value,
+                "enforce_guardrails": enforce_guardrails,
             },
             state=self.fsm.state.value,
         )
@@ -573,6 +705,11 @@ class ContinuousSessionRunner:
         shots_fired = 0
         stop_reason = "MANUAL_STOP"
         last_mode = "BALANCED"
+        active_archetype_label = universal_policy.resolve_effective_label(
+            archetype=table_archetype,
+            current_balance_entries=current_balance,
+            cusum_phase=preplay_report.phase,
+        )
         last_stake = self.base_bet
         last_cadence_ms = 220.0
         total_wagered = 0.0
@@ -583,6 +720,7 @@ class ContinuousSessionRunner:
         last_abstain_log_ts = 0.0
 
         pending_ledger = _PendingShotLedger()
+        centroid_tracker = _CentroidAgeTracker()
         latest_targets_screen: list[TargetState] = []
         last_detected_frame_id = -1
         last_cusum_log_ts: float = time.monotonic()
@@ -688,12 +826,17 @@ class ContinuousSessionRunner:
                                 width=t.width,
                                 height=t.height,
                                 confidence=t.confidence,
+                                label=t.label,
+                                multiplier=t.multiplier,
+                                is_boss=t.is_boss,
                                 timestamp=t.timestamp,
                                 track_age_frames=t.track_age_frames,
                                 ricochet_bounces=t.ricochet_bounces,
                             )
                             for t in targets_local
                         ]
+                        centroid_tracker.update(latest_targets_screen, now)
+                        universal_policy.prune_stale_targets(centroid_tracker.active_ids())
                         last_detected_frame_id = cap_state.last_fresh_frame_id
 
                 # 4. Periodic 10-second cusum_history persistence.
@@ -722,6 +865,11 @@ class ContinuousSessionRunner:
                     cusum.multiplier
                     if cusum.sample_count >= cusum.min_samples
                     else preplay_report.opening_multiplier
+                )
+                active_archetype_label = universal_policy.resolve_effective_label(
+                    archetype=table_archetype,
+                    current_balance_entries=current_balance,
+                    cusum_phase=active_phase,
                 )
                 progress = (
                     (current_balance - self.anchor_balance) / max(self.target_profit, 1e-6)
@@ -774,6 +922,7 @@ class ContinuousSessionRunner:
                         LiveStatusSnapshot(
                             state=self.fsm.state.value,
                             mode=last_mode,
+                            archetype_label=active_archetype_label,
                             break_remaining_s=pace.rest_remaining_s,
                             break_reason=pace.reason,
                             backend=cap_state.capturer.backend,
@@ -801,17 +950,63 @@ class ContinuousSessionRunner:
                     self._stop_event.wait(min(0.25, max(0.05, pace.rest_remaining_s)))
                     continue
 
-                # 7. Target selection + 1-bounce ballistics intercept + gated shot emission.
+                # 7. Target selection + archetype policy + 1-bounce ballistics + gated shot emission.
                 status_msg = "Scanning playfield..."
                 if frame is not None and now >= next_shot_allowed_ts:
-                    chosen = self._select_best_target(
+                    ranked_targets = self._rank_targets(
                         latest_targets_screen,
                         float(turret_origin[0]),
                         float(turret_origin[1]),
                         min_ev_threshold=adj.min_ev_threshold,
                         ev_distance_weight=ev_distance_weight,
                     )
-                    if chosen is not None and not self.fsm.is_estop_latched:
+                    chosen: TargetState | None = None
+                    chosen_engage = None
+                    for candidate in ranked_targets:
+                        secs_alive = centroid_tracker.seconds_alive(candidate.target_id, now)
+                        engage = universal_policy.evaluate_target(
+                            EngageObservation(
+                                target_id=candidate.target_id,
+                                seconds_alive=secs_alive,
+                                current_balance_entries=current_balance,
+                                cusum_phase=active_phase,
+                                cusum_multiplier=adj.stake_multiplier,
+                                free_aoe_weapon_active=False,
+                                cluster_size=len(latest_targets_screen),
+                                is_boss_target=candidate.is_boss,
+                                table_name=self.profile.name,
+                            ),
+                            archetype=table_archetype,
+                        )
+                        active_archetype_label = engage.effective_label
+                        if engage.allow_fire:
+                            chosen = candidate
+                            chosen_engage = engage
+                            break
+
+                    if chosen is not None and chosen_engage is not None and not self.fsm.is_estop_latched:
+                        shot_budget = budget.evaluate(
+                            current_balance,
+                            cusum_multiplier=adj.stake_multiplier,
+                            desired_bet=chosen_engage.desired_bet_entries,
+                            allow_zero_cost=chosen_engage.free_aoe_active,
+                        )
+                        last_stake = shot_budget.stake if shot_budget.allow_fire else 0.0
+                        if not shot_budget.allow_fire:
+                            stop_reason = shot_budget.reason
+                            self.fsm.disarm(stop_reason)
+                            journal.log_event(
+                                "BUDGET_HALT",
+                                {
+                                    "reason": stop_reason,
+                                    "current_balance": current_balance,
+                                    "peak_balance": budget.peak_balance,
+                                    "anchor_balance": self.anchor_balance,
+                                },
+                                state=self.fsm.state.value,
+                            )
+                            break
+
                         prefer_ricochet = self.config.max_ricochet_bounces >= 1 and (
                             chosen.ricochet_bounces > 0 or adj.mode_label == "PRESSING"
                         )
@@ -835,18 +1030,20 @@ class ContinuousSessionRunner:
                             fired = True if self.dry_run else self._click_fn(aim.x, aim.y)
                             if fired:
                                 shots_fired += 1
-                                pending_ledger.record_dispatch(
-                                    ts=now,
-                                    stake=budget_decision.stake,
-                                    balance_before=current_balance,
-                                )
+                                universal_policy.record_bullet_fired(chosen.target_id)
+                                if shot_budget.stake > 0.0:
+                                    pending_ledger.record_dispatch(
+                                        ts=now,
+                                        stake=shot_budget.stake,
+                                        balance_before=current_balance,
+                                    )
                                 pacing.record_shot(is_cold=(active_phase == "COLD"))
                                 next_shot_allowed_ts = now + (pace.jittered_interval_ms / 1000.0)
                                 journal.log_shot(
                                     target_id=chosen.target_id,
                                     aim_x=aim.x,
                                     aim_y=aim.y,
-                                    stake=budget_decision.stake,
+                                    stake=shot_budget.stake,
                                     balance_before=current_balance,
                                     rtt_ms=rtt_estimator.estimate_ms,
                                     cusum_phase=active_phase,
@@ -854,7 +1051,7 @@ class ContinuousSessionRunner:
                                 )
                                 status_msg = (
                                     f"{'DRY-FIRE' if self.dry_run else 'FIRED'} "
-                                    f"T#{chosen.target_id} -> ({aim.x:.0f}, {aim.y:.0f})"
+                                    f"[{active_archetype_label}] T#{chosen.target_id} -> ({aim.x:.0f}, {aim.y:.0f})"
                                 )
                 elif frame is None:
                     status_msg = "Awaiting capture frame..."
@@ -867,6 +1064,7 @@ class ContinuousSessionRunner:
                     LiveStatusSnapshot(
                         state=self.fsm.state.value,
                         mode=last_mode,
+                        archetype_label=active_archetype_label,
                         break_remaining_s=0.0,
                         break_reason="",
                         backend=cap_state.capturer.backend,
@@ -949,6 +1147,7 @@ class ContinuousSessionRunner:
             # Always write concise 1-page post-session debrief.
             try:
                 perf_note = (
+                    f"Archetype: {table_archetype.value} ({active_archetype_label}) | "
                     f"Loop EMA: {ema_loop_ms:.2f} ms | "
                     f"OCR valid/abstained: {ocr_valid_reads}/{ocr_abstained_reads}"
                 )
@@ -1002,6 +1201,7 @@ class ContinuousSessionRunner:
                 LiveStatusSnapshot(
                     state=self.fsm.state.value,
                     mode=last_mode,
+                    archetype_label=active_archetype_label,
                     break_remaining_s=0.0,
                     break_reason="",
                     backend=cap_state.capturer.backend,
