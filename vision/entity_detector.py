@@ -362,12 +362,131 @@ class KalmanTargetTracker:
         return out[: self.max_targets]
 
 
+def _classify_golden_dragon_blob(
+    frame_bgr: np.ndarray,
+    det: TargetState,
+    catalog: Mapping[str, EntitySpec],
+) -> EntitySpec:
+    """Classify a detected Golden Dragon — Fortune King Jackpot sprite into one of 18 species."""
+    h_img, w_img = frame_bgr.shape[:2]
+    bw = max(1.0, float(det.width))
+    bh = max(1.0, float(det.height))
+    area = bw * bh
+    norm_area = area * (1024.0 * 575.0) / max(1.0, float(w_img * h_img))
+    aspect = max(bw, bh) / max(1.0, min(bw, bh))
+
+    x1 = max(0, int(det.x - bw * 0.5))
+    y1 = max(0, int(det.y - bh * 0.5))
+    x2 = min(w_img, int(det.x + bw * 0.5))
+    y2 = min(h_img, int(det.y + bh * 0.5))
+
+    gold = pink = orange = red = blue = green = purple = dark = 0.0
+    if x2 > x1 and y2 > y1:
+        patch = frame_bgr[y1:y2:2, x1:x2:2]
+        if patch.size > 0:
+            b = patch[:, :, 0].astype(np.int16)
+            g = patch[:, :, 1].astype(np.int16)
+            r = patch[:, :, 2].astype(np.int16)
+            n = max(1.0, float(r.size))
+            mx = np.maximum(np.maximum(r, g), b)
+            gold = float(np.count_nonzero((r >= 180) & (g >= 140) & (b <= 105))) / n
+            pink = (
+                float(np.count_nonzero((r >= 175) & (b >= 120) & (r > g + 35) & (b > g + 15))) / n
+            )
+            orange = (
+                float(np.count_nonzero((r >= 185) & (g >= 70) & (g <= 165) & (b <= 85))) / n
+            )
+            red = float(np.count_nonzero((r >= 165) & (g <= 85) & (b <= 85))) / n
+            blue = float(np.count_nonzero((b >= 170) & (r <= 100) & (b > g + 25))) / n
+            green = float(np.count_nonzero((g >= 125) & (g > r + 20) & (g > b + 20))) / n
+            purple = float(np.count_nonzero((r >= 110) & (b >= 130) & (g <= 95))) / n
+            dark = float(np.count_nonzero(mx <= 75)) / n
+
+    def _pick(sid: str, fallback: str = "small_clownfish") -> EntitySpec:
+        if sid in catalog:
+            return catalog[sid]
+        if fallback in catalog:
+            return catalog[fallback]
+        return next(iter(catalog.values()))
+
+    if norm_area >= 48000.0:
+        if green >= 0.04:
+            return _pick("emerald_dragon_boss")
+        if dark >= 0.14 and gold < 0.12:
+            return _pick("flame_orca_boss")
+        if orange >= 0.08 and red >= 0.015:
+            return _pick("lucky_buddha_koi_boss")
+        if norm_area >= 95000.0 and gold >= 0.12:
+            return _pick("fire_phoenix_boss")
+        return _pick("golden_shark_boss")
+
+    if norm_area >= 14000.0:
+        if pink >= 0.14:
+            return _pick("giant_pufferfish")
+        if blue >= 0.18 and pink < 0.08:
+            return _pick("blue_manta_ray")
+        if green >= 0.06:
+            return _pick("emerald_dragon_boss")
+        if dark >= 0.14 and gold < 0.22 and orange < 0.15:
+            return _pick("flame_orca_boss")
+        if gold >= 0.20 and norm_area < 42000.0 and orange < 0.12:
+            return _pick("golden_jellyfish_feature")
+        if norm_area >= 32000.0 and gold >= 0.14:
+            return _pick("golden_shark_boss")
+        if orange >= 0.11:
+            return _pick("giant_clownfish")
+        if norm_area >= 28000.0:
+            return _pick("golden_shark_boss")
+        return _pick("giant_clownfish")
+
+    if norm_area >= 6200.0:
+        if pink >= 0.14:
+            return _pick("giant_pufferfish")
+        if blue >= 0.18:
+            return _pick("blue_manta_ray")
+        if green >= 0.05:
+            return _pick("green_sea_turtle")
+        if orange >= 0.14:
+            return _pick("giant_clownfish")
+        if dark >= 0.16:
+            return _pick("flame_orca_boss")
+        return _pick("green_sea_turtle")
+
+    if norm_area >= 1900.0:
+        if pink >= 0.12 and norm_area <= 2600.0:
+            return _pick("pink_pufferfish_small")
+        if pink >= 0.07:
+            return _pick("pink_octopus")
+        if red >= 0.06:
+            return _pick("red_lobster")
+        if purple >= 0.08 and aspect >= 2.2:
+            return _pick("purple_swordfish")
+        if purple >= 0.04 or (blue >= 0.18 and norm_area >= 3200.0):
+            return _pick("purple_striped_fish")
+        if norm_area <= 2950.0 and (orange >= 0.04 or gold >= 0.05):
+            return _pick("small_orange_koi")
+        return _pick("red_lobster")
+
+    if pink >= 0.12:
+        return _pick("pink_pufferfish_small")
+    if norm_area < 700.0 and orange < 0.08:
+        return _pick("tiny_butterfly_fish")
+    if norm_area >= 1200.0 and (orange >= 0.04 or gold >= 0.05):
+        return _pick("small_orange_koi")
+    if orange >= 0.05:
+        return _pick("small_clownfish")
+    return _pick("tiny_butterfly_fish")
+
+
 def _classify_blob_heuristic(
     frame_bgr: np.ndarray,
     det: TargetState,
     catalog: Mapping[str, EntitySpec],
 ) -> EntitySpec:
     """Classify a detected moving sprite into an EntitySpec using area, aspect, and color."""
+    if "lucky_buddha_koi_boss" in catalog:
+        return _classify_golden_dragon_blob(frame_bgr, det, catalog)
+
     area = max(1.0, float(det.width) * float(det.height))
     h_img, w_img = frame_bgr.shape[:2]
     x1 = max(0, int(det.x - det.width * 0.5))
@@ -408,7 +527,7 @@ def _classify_blob_heuristic(
 
 
 def _is_vfx_explosion_or_bullet(frame_bgr: np.ndarray, det: TargetState) -> bool:
-    """Reject obvious particle bursts, coin flashes, and tiny projectile dots."""
+    """Reject obvious particle bursts, coin flashes, dark broadcast toasts, and bullet dots."""
     w = float(det.width)
     h = float(det.height)
     area = w * h
@@ -419,7 +538,6 @@ def _is_vfx_explosion_or_bullet(frame_bgr: np.ndarray, det: TargetState) -> bool
         # Thin fast bullet streak.
         return True
 
-    # Reject pure bright white flash explosions (saturation near 0, luminance > 235 across >75% of patch).
     h_img, w_img = frame_bgr.shape[:2]
     x1 = max(0, int(det.x - w * 0.5))
     y1 = max(0, int(det.y - h * 0.5))
@@ -431,6 +549,11 @@ def _is_vfx_explosion_or_bullet(frame_bgr: np.ndarray, det: TargetState) -> bool
             min_ch = np.minimum(np.minimum(patch[:, :, 0], patch[:, :, 1]), patch[:, :, 2])
             if float(np.count_nonzero(min_ch >= 235)) / float(min_ch.size) > 0.78:
                 return True
+            # Reject wide dark semi-transparent broadcast toast banners (e.g. "...obtained 177 Bonus!").
+            if w >= 240.0 and h <= 56.0 and (w / max(1.0, h)) >= 5.5:
+                max_ch = np.maximum(np.maximum(patch[:, :, 0], patch[:, :, 1]), patch[:, :, 2])
+                if float(np.count_nonzero(max_ch <= 115)) / float(max_ch.size) >= 0.45:
+                    return True
     return False
 
 

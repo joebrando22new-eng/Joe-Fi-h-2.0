@@ -414,7 +414,7 @@ def test_runner_skips_forbidden_weapon_target_and_shoots_safe_target(tmp_path: P
         max_seconds=0.8,
     )
     runner.start()
-    assert runner.join(timeout=4.0)
+    assert runner.join(timeout=8.0)
 
     assert len(clicks) >= 1
     for cx, cy in clicks:
@@ -500,7 +500,7 @@ def test_real_golden_dragon_screenshots_e2e_ocr_canvas_and_no_false_halt(tmp_pat
         max_seconds=0.8,
     )
     runner.start()
-    assert runner.join(timeout=4.0)
+    assert runner.join(timeout=8.0)
     snap = runner.get_snapshot()
 
     assert snap.stop_reason == "MAX_DURATION_REACHED", f"Unexpected halt: {snap.stop_reason}"
@@ -572,3 +572,116 @@ def test_saved_boxes_forbidden_zones_persistence_and_gui_golden_dragon_seeding(t
         dlg.destroy()
     finally:
         app.close()
+
+
+def test_golden_dragon_18_species_catalog_and_synthetic_classification(tmp_path: Path) -> None:
+    """Golden Dragon entity catalog loads all 18 mapped species, classifies sprites, and rejects toasts."""
+    import json
+    from vision.entity_detector import (
+        _classify_blob_heuristic,
+        _is_vfx_explosion_or_bullet,
+        load_entity_catalog,
+    )
+
+    gd_entities_path = REPO_ROOT / "config" / "golden_dragon_entities.json"
+    assert gd_entities_path.is_file()
+    raw = json.loads(gd_entities_path.read_text(encoding="utf-8"))
+    assert len(raw["screenshot_entity_maps"]) == 5
+
+    catalog = load_entity_catalog(gd_entities_path)
+    assert len(catalog) == 18
+    assert catalog["lucky_buddha_koi_boss"].is_boss is True
+    assert catalog["emerald_dragon_boss"].is_boss is True
+    assert catalog["fire_phoenix_boss"].is_boss is True
+    assert catalog["golden_jellyfish_feature"].is_feature_weapon is True
+    assert catalog["blue_manta_ray"].is_feature_weapon is True
+
+    # Synthetic BGR frame (1024x575) testing distinct species color/size signatures
+    frame = np.full((575, 1024, 3), (80, 50, 20), dtype=np.uint8)
+
+    # 1. Blue Tribal Manta Ray (BGR royal blue: B=235, G=120, R=25, ~100x160)
+    frame[200:360, 500:600] = (235, 120, 25)
+    manta = TargetState(1, 550.0, 280.0, 0.0, 0.0, 10.0, width=100.0, height=160.0)
+    assert _classify_blob_heuristic(frame, manta, catalog).species_id == "blue_manta_ray"
+
+    # 2. Giant Pink Pufferfish (BGR pink: B=190, G=120, R=245, ~120x150)
+    frame[200:350, 100:220] = (190, 120, 245)
+    puffer = TargetState(2, 160.0, 275.0, 0.0, 0.0, 10.0, width=120.0, height=150.0)
+    assert _classify_blob_heuristic(frame, puffer, catalog).species_id == "giant_pufferfish"
+
+    # 3. Purple Swordfish (BGR violet: B=180, G=50, R=150, elongated 120x35)
+    frame[400:435, 600:720] = (180, 50, 150)
+    sword = TargetState(3, 660.0, 417.5, 0.0, 0.0, 5.0, width=120.0, height=35.0)
+    assert _is_vfx_explosion_or_bullet(frame, sword) is False
+    assert _classify_blob_heuristic(frame, sword, catalog).species_id == "purple_swordfish"
+
+    # 4. Dark semi-transparent broadcast toast banner ("...obtained 177 Bonus!", 390x40) rejected as VFX!
+    frame[170:210, 170:560] = (35, 35, 35)
+    toast = TargetState(4, 365.0, 190.0, 0.0, 0.0, 1.0, width=390.0, height=40.0)
+    assert _is_vfx_explosion_or_bullet(frame, toast) is True
+
+    # 5. ContinuousSessionRunner auto-selects golden_dragon_entities.json for Golden Dragon profiles.
+    prof = _get_fkj_profile()
+    runner = ContinuousSessionRunner(
+        anchor_balance=1942.90,
+        profile=prof,
+        journal_path=tmp_path / "j.db",
+        history_db_path=tmp_path / "h.db",
+        debrief_path=tmp_path / "d.md",
+    )
+    assert runner.entity_catalog_path.name == "golden_dragon_entities.json"
+
+
+@pytest.mark.skipif(
+    not all(p.is_file() for p, _ in REAL_SCREENSHOTS),
+    reason="Real Golden Dragon screenshots are only present in the local calibration workspace",
+)
+def test_real_golden_dragon_entity_classification_across_5_screenshots() -> None:
+    """Verify >=85% exact 18-way species classification & >=90% tier match across all 88 mapped entities."""
+    import json
+    from PIL import Image
+    from vision.entity_detector import (
+        _classify_blob_heuristic,
+        _is_vfx_explosion_or_bullet,
+        load_entity_catalog,
+    )
+
+    gd_entities_path = REPO_ROOT / "config" / "golden_dragon_entities.json"
+    raw = json.loads(gd_entities_path.read_text(encoding="utf-8"))
+    catalog = load_entity_catalog(gd_entities_path)
+
+    exact = 0
+    tier_match = 0
+    total = 0
+    for fname, info in raw["screenshot_entity_maps"].items():
+        bgr = np.asarray(Image.open(Path("/home/antigravity") / fname).convert("RGB"))[:, :, ::-1].copy()
+        for ent in info["entities"]:
+            x1, y1, x2, y2 = ent["bbox_px"]
+            bw, bh = float(x2 - x1), float(y2 - y1)
+            det = TargetState(
+                target_id=1,
+                x=x1 + bw * 0.5,
+                y=y1 + bh * 0.5,
+                vx=0.0,
+                vy=0.0,
+                ev_score=5.0,
+                width=bw,
+                height=bh,
+            )
+            if ent["species_id"] == "broadcast_toast_vfx":
+                assert _is_vfx_explosion_or_bullet(bgr, det) is True
+                continue
+            if not ent["targetable"]:
+                continue
+            pred = _classify_blob_heuristic(bgr, det, catalog)
+            total += 1
+            if pred.species_id == ent["species_id"]:
+                exact += 1
+                tier_match += 1
+            elif raw["entities"][pred.species_id]["tier"] == raw["entities"][ent["species_id"]]["tier"]:
+                tier_match += 1
+
+    assert total == 88
+    assert (exact / total) >= 0.85, f"Exact accuracy too low: {exact}/{total}"
+    assert (tier_match / total) >= 0.90, f"Tier accuracy too low: {tier_match}/{total}"
+

@@ -274,7 +274,16 @@ class ContinuousSessionRunner:
         self.profile: GameProfile = profile or get_default_profile()
         self.learned_params_path: Path = Path(learned_params_path)
         self.universal_tables_path: Path = resolve_bundled_path(universal_tables_path)
-        self.entity_catalog_path: Path = resolve_bundled_path(entity_catalog_path)
+        if (
+            str(entity_catalog_path) == "config/entity_catalog.json"
+            and self.profile.hud_layout == "golden_dragon_fkj"
+        ):
+            gd_catalog = resolve_bundled_path("config/golden_dragon_entities.json")
+            self.entity_catalog_path: Path = (
+                gd_catalog if gd_catalog.is_file() else resolve_bundled_path(entity_catalog_path)
+            )
+        else:
+            self.entity_catalog_path = resolve_bundled_path(entity_catalog_path)
         self.golden_dragon_templates_path: Path = resolve_bundled_path(
             "config/golden_dragon_templates.json"
         )

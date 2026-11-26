@@ -15,6 +15,7 @@ a = Analysis(
         ("../config/joefish_v2.json", "config"),
         ("../config/universal_fish_tables.json", "config"),
         ("../config/entity_catalog.json", "config"),
+        ("../config/golden_dragon_entities.json", "config"),
         ("../config/golden_dragon_templates.json", "config"),
     ],
     hiddenimports=[

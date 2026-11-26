@@ -1511,6 +1511,12 @@ class JoeFishApp:
                 self._settings_dialog.destroy()
         except tk.TclError:
             pass
+        for attr, val in list(vars(self).items()):
+            if isinstance(val, tk.Variable):
+                try:
+                    setattr(self, attr, None)
+                except Exception:
+                    pass
         try:
             self.root.destroy()
         except tk.TclError:
