@@ -20,6 +20,7 @@ class LosAssessment:
     used_ricochet: bool
     ricochet_clear: bool
     ricochet_wall: str | None = None
+    aim_blocked_by_forbidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,25 @@ class KillFeasibility:
     kill_prob: float
     should_engage: bool
     reason: str
+
+
+def point_in_forbidden_zones(
+    x: float,
+    y: float,
+    forbidden_zones: Sequence[Bounds],
+    *,
+    margin_px: float = 0.0,
+) -> bool:
+    """Return True if ``(x, y)`` lies inside (or within ``margin_px`` of) any forbidden zone."""
+    if not forbidden_zones:
+        return False
+    px, py = float(x), float(y)
+    m = max(0.0, float(margin_px))
+    for zone in forbidden_zones:
+        x1, y1, x2, y2 = (float(v) for v in zone)
+        if (x1 - m) <= px <= (x2 + m) and (y1 - m) <= py <= (y2 + m):
+            return True
+    return False
 
 
 def segment_intersects_circle(
@@ -91,30 +111,37 @@ class LosAnalyzer:
         rtt_ms: float,
         bounds: Bounds | None = None,
         prefer_ricochet: bool = False,
+        forbidden_zones: Sequence[Bounds] = (),
     ) -> LosAssessment:
-        """Compute direct aim; if blocked by another fish, bank off the clearest 1-bounce wall."""
+        """Compute direct aim; if blocked or forbidden, bank off the clearest safe 1-bounce wall."""
         ox, oy = float(origin_x), float(origin_y)
         direct_aim = solver.solve_intercept(
             ox, oy, target, rtt_ms=rtt_ms, bounds=bounds, prefer_ricochet=False
+        )
+        direct_forbidden = point_in_forbidden_zones(
+            direct_aim.x, direct_aim.y, forbidden_zones, margin_px=6.0
         )
         blocker = self._first_blocker(
             ox, oy, direct_aim.x, direct_aim.y, target_id=target.target_id, obstacles=obstacles
         )
 
-        # Direct line of sight is unobstructed and ricochet not explicitly preferred.
-        if blocker is None and not prefer_ricochet:
+        # Direct line of sight is unobstructed, safe from forbidden HUD zones, and ricochet not forced.
+        if blocker is None and not direct_forbidden and not prefer_ricochet:
             return LosAssessment(
                 clear_direct=True,
                 blocker_id=None,
                 aim_point=direct_aim,
                 used_ricochet=False,
                 ricochet_clear=False,
+                aim_blocked_by_forbidden=False,
             )
 
-        # Evaluate 1-bounce wall reflections to route around foreground blockers (or satisfy prefer_ricochet).
+        # Evaluate 1-bounce wall reflections skipping any wall bounce inside forbidden HUD zones.
         if bounds is not None and solver.max_bounces >= 1:
             candidates = solver.solve_bounce_candidates(ox, oy, target, rtt_ms=rtt_ms, bounds=bounds)
             for wall, wall_pt, impact_pt, _ in candidates:
+                if point_in_forbidden_zones(wall_pt.x, wall_pt.y, forbidden_zones, margin_px=6.0):
+                    continue
                 b1 = self._first_blocker(
                     ox, oy, wall_pt.x, wall_pt.y, target_id=target.target_id, obstacles=obstacles
                 )
@@ -130,20 +157,22 @@ class LosAnalyzer:
                 )
                 if b2 is None:
                     return LosAssessment(
-                        clear_direct=(blocker is None),
+                        clear_direct=(blocker is None and not direct_forbidden),
                         blocker_id=blocker,
                         aim_point=wall_pt,
                         used_ricochet=True,
                         ricochet_clear=True,
                         ricochet_wall=wall,
+                        aim_blocked_by_forbidden=False,
                     )
 
         return LosAssessment(
-            clear_direct=(blocker is None),
+            clear_direct=(blocker is None and not direct_forbidden),
             blocker_id=blocker,
             aim_point=direct_aim,
             used_ricochet=False,
             ricochet_clear=False,
+            aim_blocked_by_forbidden=direct_forbidden,
         )
 
 

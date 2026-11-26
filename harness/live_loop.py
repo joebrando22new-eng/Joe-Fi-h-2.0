@@ -28,7 +28,7 @@ from policy.preplay_cusum import PrePlayCusumIdentifier
 from policy.rl_policy import RlPolicyWrapper
 from predict.aoe_solver import AoeClusterSolver
 from predict.ballistics import BallisticsSolver, RollingRttEstimator
-from predict.targeting_math import EtkEvaluator, LosAnalyzer
+from predict.targeting_math import EtkEvaluator, LosAnalyzer, point_in_forbidden_zones
 from safety.provenance import compute_tree_fingerprint, load_and_verify_config
 from safety.scene_guard import SceneGuard, SceneState
 from safety.session_fsm import JoeFishSessionFsm
@@ -42,7 +42,11 @@ from vision.entity_detector import OnnxFishDetector
 from vision.feature_hud import ActiveFeatureState, FeatureWeaponDetector, RivalFireDetector
 from vision.live_vision import JackpotOcrReader, LiveGoldChannelOcr
 from vision.neural_onnx import OnnxDigitClassifier
-from vision.template_calibrator import DigitTemplateCalibrator
+from vision.template_calibrator import (
+    DigitTemplateCalibrator,
+    isolate_entries_mask,
+    isolate_gold_mask,
+)
 
 
 TARGET_LOOP_PERIOD_S: float = 1.0 / 30.0
@@ -253,7 +257,7 @@ class ContinuousSessionRunner:
         entity_catalog_path: str | Path = "config/entity_catalog.json",
         smooth_cursor: bool = False,
         async_input: bool = False,
-        ocr_stale_timeout_s: float = 6.0,
+        ocr_stale_timeout_s: float = 12.0,
         settle_timeout_s: float = BREAK_EVEN_SETTLE_TIMEOUT_S,
         focus_check_fn: Callable[[int | None], tuple[bool, tuple[int, int, int, int] | None]]
         | None = None,
@@ -271,6 +275,9 @@ class ContinuousSessionRunner:
         self.learned_params_path: Path = Path(learned_params_path)
         self.universal_tables_path: Path = resolve_bundled_path(universal_tables_path)
         self.entity_catalog_path: Path = resolve_bundled_path(entity_catalog_path)
+        self.golden_dragon_templates_path: Path = resolve_bundled_path(
+            "config/golden_dragon_templates.json"
+        )
         self.learned_generation, self.learned_params = load_learned_params(self.learned_params_path)
 
         # Apply profile and UI overrides without touching Tier-1 safety floors.
@@ -340,7 +347,13 @@ class ContinuousSessionRunner:
         if weapon_switching_enabled:
             self._weapon_switching_event.set()
 
-        self.templates_path: Path = Path(templates_path)
+        if (
+            str(templates_path) == "telemetry/templates/session_templates.json"
+            and self.profile.hud_layout == "golden_dragon_fkj"
+        ):
+            self.templates_path: Path = Path("telemetry/templates/golden_dragon_templates.json")
+        else:
+            self.templates_path = Path(templates_path)
         self.boxes_path: Path = Path(boxes_path)
         self.journal_path: Path = Path(journal_path)
         self.history_db_path: Path = Path(history_db_path)
@@ -483,6 +496,9 @@ class ContinuousSessionRunner:
             ry2 = max(ry1 + 1, int(round(ny1 + (rect[3] - oy1) * sy)))
             return (rx1, ry1, rx2, ry2)
 
+        remapped_forbidden = tuple(
+            r for r in (_remap_rect(z) for z in self.boxes.forbidden_zones) if r is not None
+        )
         self.boxes = SavedBoxes(
             seat_index=self.boxes.seat_index,
             balance_roi=_remap_rect(self.boxes.balance_roi),
@@ -493,6 +509,7 @@ class ContinuousSessionRunner:
             bet_down_origin=_remap_pt(self.boxes.bet_down_origin),
             bet_badge_roi=_remap_rect(self.boxes.bet_badge_roi),
             lock_on_origin=_remap_pt(self.boxes.lock_on_origin),
+            forbidden_zones=remapped_forbidden,
         )
 
     def get_snapshot(self) -> LiveStatusSnapshot:
@@ -560,20 +577,48 @@ class ContinuousSessionRunner:
 
     def _resolve_rois(
         self,
+        canvas_rect: tuple[int, int, int, int] | None = None,
     ) -> tuple[
         tuple[int, int],
         tuple[int, int, int, int],
         tuple[int, int, int, int],
         tuple[int, int, int, int],
     ]:
-        default_turret, default_bal, default_jp, default_safe_pf = WindowHooker.seat_geometry(
-            self.window_rect, self.boxes.seat_index
-        )
+        base_rect = canvas_rect or self.window_rect
+        if self.profile.hud_layout == "golden_dragon_fkj":
+            layout = WindowHooker.golden_dragon_fkj_layout(base_rect, self.boxes.seat_index)
+            default_turret = layout["turret_origin"]
+            default_bal = layout["balance_roi"]
+            default_jp = layout["jackpot_roi"]
+            default_safe_pf = layout["playfield_roi"]
+        else:
+            default_turret, default_bal, default_jp, default_safe_pf = WindowHooker.seat_geometry(
+                base_rect, self.boxes.seat_index
+            )
         turret = self.boxes.turret_origin or default_turret
         balance_roi = self.boxes.balance_roi or default_bal
         jackpot_roi = self.boxes.jackpot_roi or default_jp
         playfield_roi = self.boxes.playfield_roi or default_safe_pf
         return turret, balance_roi, jackpot_roi, playfield_roi
+
+    def _resolve_forbidden_zones(
+        self,
+        canvas_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[tuple[float, float, float, float], ...]:
+        base_rect = canvas_rect or self.window_rect
+        defaults = WindowHooker.default_forbidden_zones(
+            base_rect,
+            layout=self.profile.hud_layout,
+        )
+        merged: list[tuple[float, float, float, float]] = []
+        seen: set[tuple[int, int, int, int]] = set()
+        for zone in (*defaults, *self.boxes.forbidden_zones):
+            key = (int(zone[0]), int(zone[1]), int(zone[2]), int(zone[3]))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append((float(key[0]), float(key[1]), float(key[2]), float(key[3])))
+        return tuple(merged)
 
     @staticmethod
     def _to_local_roi(
@@ -733,7 +778,27 @@ class ContinuousSessionRunner:
         journal = TelemetryJournal(self.journal_path)
         history = PersistentHistoryStore(self.history_db_path)
 
-        calibrator = DigitTemplateCalibrator(self.templates_path)
+        if self.profile.ocr_mask_mode == "gold":
+            primary_mask = isolate_gold_mask
+            fallback_mask = isolate_entries_mask
+        elif self.profile.ocr_mask_mode == "entries":
+            primary_mask = isolate_entries_mask
+            fallback_mask = isolate_gold_mask
+        else:
+            primary_mask = isolate_entries_mask
+            fallback_mask = isolate_gold_mask
+
+        seed_fallback = (
+            self.golden_dragon_templates_path
+            if self.profile.hud_layout == "golden_dragon_fkj"
+            and self.golden_dragon_templates_path.is_file()
+            else None
+        )
+        calibrator = DigitTemplateCalibrator(
+            self.templates_path,
+            mask_fn=primary_mask,
+            fallback_path=seed_fallback,
+        )
         balance_reader = VerifiedBalanceReader(
             min_confidence=self.config.min_digit_confidence_floor,
             min_margin=self.config.min_best_runner_up_margin,
@@ -748,6 +813,9 @@ class ContinuousSessionRunner:
                 balance_reader=balance_reader,
                 onnx_classifier=onnx_digits,
                 neural_enabled=self.neural_classifier_enabled,
+                mask_fn=primary_mask,
+                fallback_mask_fn=fallback_mask,
+                allow_decimal_credit_scale=self.profile.decimal_credit_scale,
             )
         )
         jackpot_reader = JackpotOcrReader(ocr)
@@ -758,12 +826,20 @@ class ContinuousSessionRunner:
         )
         feature_detector = FeatureWeaponDetector()
         rival_detector = RivalFireDetector()
-        scene_guard = SceneGuard(ocr_stale_timeout_s=self.ocr_stale_timeout_s)
+        scene_guard = SceneGuard(
+            ocr_stale_timeout_s=self.ocr_stale_timeout_s,
+            max_consecutive_ocr_abstains=45 if self.ocr_stale_timeout_s >= 4.0 else 15,
+        )
         los_analyzer = LosAnalyzer()
         etk_evaluator = EtkEvaluator()
         aoe_solver = AoeClusterSolver()
 
-        turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois()
+        active_canvas_rect = self.window_rect
+        canvas_calibrated = False
+        turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois(
+            canvas_rect=active_canvas_rect
+        )
+        active_forbidden_zones = self._resolve_forbidden_zones(canvas_rect=active_canvas_rect)
         win_origin = (self.window_rect[0], self.window_rect[1])
         bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
         jp_roi_local = self._to_local_roi(jp_roi_screen, win_origin)
@@ -898,6 +974,7 @@ class ContinuousSessionRunner:
         last_bet_badge_ts: float = 0.0
         ema_loop_ms = 0.0
         last_abstain_log_ts = 0.0
+        last_forbidden_log_ts = 0.0
         active_feature_state = ActiveFeatureState()
         current_scene_state: str = SceneState.IN_GAME.value
         locked_boss_ids: set[int] = set()
@@ -935,8 +1012,13 @@ class ContinuousSessionRunner:
                         old_rect = self.window_rect
                         self.window_rect = live_rect
                         self._reanchor_boxes_for_rect(old_rect, live_rect)
+                        active_canvas_rect = self.window_rect
+                        canvas_calibrated = False
                         turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = (
-                            self._resolve_rois()
+                            self._resolve_rois(canvas_rect=active_canvas_rect)
+                        )
+                        active_forbidden_zones = self._resolve_forbidden_zones(
+                            canvas_rect=active_canvas_rect
                         )
                         win_origin = (self.window_rect[0], self.window_rect[1])
                         bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
@@ -962,6 +1044,39 @@ class ContinuousSessionRunner:
                     )
                     break
 
+                # 1b. Auto-detect colorful game canvas inside dark web wrapper chrome (e.g., Golden Dragon).
+                if frame is not None and not canvas_calibrated:
+                    canvas_calibrated = True
+                    if self.profile.hud_layout == "golden_dragon_fkj":
+                        detected_canvas = WindowHooker.detect_game_canvas(frame, self.window_rect)
+                        if detected_canvas != active_canvas_rect:
+                            active_canvas_rect = detected_canvas
+                            turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = (
+                                self._resolve_rois(canvas_rect=active_canvas_rect)
+                            )
+                            active_forbidden_zones = self._resolve_forbidden_zones(
+                                canvas_rect=active_canvas_rect
+                            )
+                            bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
+                            jp_roi_local = self._to_local_roi(jp_roi_screen, win_origin)
+                            pf_roi_local = self._to_local_roi(pf_roi_screen, win_origin)
+                            ballistics.projectile_speed_px_s = (
+                                BallisticsSolver.scaled_speed_for_width(
+                                    max(320.0, float(pf_roi_screen[2] - pf_roi_screen[0]))
+                                )
+                            )
+                            journal.log_event(
+                                "CANVAS_DETECTED",
+                                {
+                                    "window_rect": list(self.window_rect),
+                                    "canvas_rect": list(active_canvas_rect),
+                                    "balance_roi": list(bal_roi_screen),
+                                    "playfield_roi": list(pf_roi_screen),
+                                    "forbidden_zone_count": len(active_forbidden_zones),
+                                },
+                                state=self.fsm.state.value,
+                            )
+
                 # 2. Live OCR: read-only jackpot banner + auto-sync Entries -> multi-shot ledger, RTT, CUSUM.
                 frame_ocr_abstained = False
                 if frame is not None:
@@ -979,6 +1094,29 @@ class ContinuousSessionRunner:
 
                     if self.auto_sync_balance:
                         bal_read = ocr.read_frame(frame, bal_roi_local, timestamp=now)
+                        if (
+                            not bal_read.is_valid
+                            and self.profile.hud_layout == "golden_dragon_fkj"
+                        ):
+                            fkj_bal_screen = WindowHooker.golden_dragon_fkj_layout(
+                                active_canvas_rect, self.boxes.seat_index
+                            )["balance_roi"]
+                            fkj_bal_local = self._to_local_roi(fkj_bal_screen, win_origin)
+                            if fkj_bal_local != bal_roi_local:
+                                probe_read = ocr.read_frame(frame, fkj_bal_local, timestamp=now)
+                                if probe_read.is_valid and probe_read.value is not None:
+                                    bal_read = probe_read
+                                    bal_roi_screen = fkj_bal_screen
+                                    bal_roi_local = fkj_bal_local
+                                    journal.log_event(
+                                        "BALANCE_ROI_AUTO_RECOVERED",
+                                        {
+                                            "balance_roi": list(bal_roi_screen),
+                                            "value": float(probe_read.value),
+                                            "confidence": probe_read.confidence,
+                                        },
+                                        state=self.fsm.state.value,
+                                    )
                         if bal_read.is_valid and bal_read.value is not None:
                             ocr_valid_reads += 1
                             last_valid_ocr_ts = now
@@ -1241,6 +1379,7 @@ class ContinuousSessionRunner:
                 ):
                     chosen: TargetState | None = None
                     chosen_engage = None
+                    chosen_los = None
                     chosen_etk_s: float | None = None
                     aim_x: float | None = None
                     aim_y: float | None = None
@@ -1260,7 +1399,12 @@ class ContinuousSessionRunner:
                                 latest_targets_screen,
                                 bounds=pf_bounds,
                             )
-                        if aoe_sol is not None:
+                        if aoe_sol is not None and not point_in_forbidden_zones(
+                            aoe_sol.aim_x,
+                            aoe_sol.aim_y,
+                            active_forbidden_zones,
+                            margin_px=6.0,
+                        ):
                             chosen = max(latest_targets_screen, key=lambda t: t.ev_score)
                             chosen_engage = universal_policy.evaluate_target(
                                 EngageObservation(
@@ -1327,11 +1471,50 @@ class ContinuousSessionRunner:
                                 archetype=table_archetype,
                             )
                             active_archetype_label = engage.effective_label
-                            if engage.allow_fire:
-                                chosen = candidate
-                                chosen_engage = engage
-                                chosen_etk_s = etk_res.estimated_ttk_s
-                                break
+                            if not engage.allow_fire:
+                                continue
+
+                            prefer_ricochet = self.config.max_ricochet_bounces >= 1 and (
+                                candidate.ricochet_bounces > 0 or adj.mode_label == "PRESSING"
+                            )
+                            los_res = los_analyzer.resolve_aim(
+                                float(turret_origin[0]),
+                                float(turret_origin[1]),
+                                candidate,
+                                latest_targets_screen,
+                                solver=ballistics,
+                                rtt_ms=rtt_estimator.estimate_ms,
+                                bounds=pf_bounds,
+                                prefer_ricochet=prefer_ricochet,
+                                forbidden_zones=active_forbidden_zones,
+                            )
+                            if los_res.aim_blocked_by_forbidden or point_in_forbidden_zones(
+                                los_res.aim_point.x,
+                                los_res.aim_point.y,
+                                active_forbidden_zones,
+                                margin_px=6.0,
+                            ):
+                                if (now - last_forbidden_log_ts) >= 3.0:
+                                    journal.log_event(
+                                        "FORBIDDEN_ZONE_BLOCKED",
+                                        {
+                                            "target_id": candidate.target_id,
+                                            "aim_x": round(los_res.aim_point.x, 1),
+                                            "aim_y": round(los_res.aim_point.y, 1),
+                                        },
+                                        state=self.fsm.state.value,
+                                    )
+                                    last_forbidden_log_ts = now
+                                continue
+
+                            chosen = candidate
+                            chosen_engage = engage
+                            chosen_los = los_res
+                            chosen_etk_s = etk_res.estimated_ttk_s
+                            aim_x = los_res.aim_point.x
+                            aim_y = los_res.aim_point.y
+                            used_ricochet = los_res.used_ricochet
+                            break
 
                     if chosen is not None and chosen_engage is not None and not self.fsm.is_estop_latched:
                         requested_bet = (
@@ -1378,44 +1561,35 @@ class ContinuousSessionRunner:
                                     journal=journal,
                                 )
 
-                        if aim_x is None or aim_y is None:
-                            prefer_ricochet = self.config.max_ricochet_bounces >= 1 and (
-                                chosen.ricochet_bounces > 0 or adj.mode_label == "PRESSING"
-                            )
-                            los_res = los_analyzer.resolve_aim(
-                                float(turret_origin[0]),
-                                float(turret_origin[1]),
-                                chosen,
-                                latest_targets_screen,
-                                solver=ballistics,
-                                rtt_ms=rtt_estimator.estimate_ms,
-                                bounds=pf_bounds,
-                                prefer_ricochet=prefer_ricochet,
-                            )
-                            aim_x = los_res.aim_point.x
-                            aim_y = los_res.aim_point.y
-                            used_ricochet = los_res.used_ricochet
-                            if (
-                                not los_res.clear_direct
-                                and not los_res.ricochet_clear
-                                and chosen.is_boss
-                                and self.boxes.lock_on_origin is not None
-                                and weapon_switch_on
-                                and chosen.target_id not in locked_boss_ids
-                            ):
-                                pre_clicks.append(
-                                    (
-                                        float(self.boxes.lock_on_origin[0]),
-                                        float(self.boxes.lock_on_origin[1]),
-                                    )
+                        if (
+                            chosen_los is not None
+                            and not chosen_los.clear_direct
+                            and not chosen_los.ricochet_clear
+                            and chosen.is_boss
+                            and self.boxes.lock_on_origin is not None
+                            and weapon_switch_on
+                            and chosen.target_id not in locked_boss_ids
+                        ):
+                            pre_clicks.append(
+                                (
+                                    float(self.boxes.lock_on_origin[0]),
+                                    float(self.boxes.lock_on_origin[1]),
                                 )
-                                locked_boss_ids.add(chosen.target_id)
+                            )
+                            locked_boss_ids.add(chosen.target_id)
 
                         if self.fsm.state == SessionState.Armed:
                             self.fsm.transition(SessionState.Firing, "Target acquired")
 
-                        if self.fsm.is_firing_allowed:
-                            if self.async_input and input_executor is not None:
+                        if self.fsm.is_firing_allowed and aim_x is not None and aim_y is not None:
+                            if point_in_forbidden_zones(
+                                float(aim_x),
+                                float(aim_y),
+                                active_forbidden_zones,
+                                margin_px=0.0,
+                            ):
+                                fired = False
+                            elif self.async_input and input_executor is not None:
                                 fired = input_executor.submit(
                                     FireCommand(
                                         aim_x=float(aim_x),
@@ -1428,6 +1602,7 @@ class ContinuousSessionRunner:
                                             float(turret_origin[1]),
                                         ),
                                         bounds=pf_bounds,
+                                        forbidden_zones=active_forbidden_zones,
                                         expiry_s=0.35,
                                         pre_clicks=tuple(pre_clicks),
                                     )
@@ -1451,6 +1626,7 @@ class ContinuousSessionRunner:
                                             float(turret_origin[1]),
                                         ),
                                         bounds=pf_bounds,
+                                        forbidden_zones=active_forbidden_zones,
                                         stop_event=self._stop_event,
                                         click_fn=lambda x, y, _h: bool(self._click_fn(x, y)),
                                     )

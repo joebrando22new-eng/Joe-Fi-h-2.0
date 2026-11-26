@@ -180,6 +180,7 @@ _CLASSIFICATION_PATTERNS: tuple[tuple[TableArchetype, tuple[str, ...]], ...] = (
     (
         TableArchetype.PROGRESSIVE_JACKPOT_BOSS,
         (
+            "fortune king",
             "golden toad",
             "fortune kings",
             "dragon fury",

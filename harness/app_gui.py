@@ -19,7 +19,11 @@ from policy.archetypes import UniversalTablePolicy
 from safety.provenance import load_and_verify_config
 from safety.session_fsm import JoeFishSessionFsm
 from vision.box_store import PersistedBoxStore, SavedBoxes
-from vision.template_calibrator import DigitTemplateCalibrator
+from vision.template_calibrator import (
+    DigitTemplateCalibrator,
+    isolate_entries_mask,
+    isolate_gold_mask,
+)
 
 
 OUTER_BORDER_BLUE = "#2b4cc4"
@@ -237,6 +241,10 @@ class JoeFishApp:
 
         self.box_store: PersistedBoxStore = PersistedBoxStore(boxes_path)
         self.boxes: SavedBoxes = self.box_store.load()
+        self._base_templates_path: Path = Path(templates_path)
+        self._custom_templates_path: bool = (
+            str(templates_path) != "telemetry/templates/session_templates.json"
+        )
         self.calibrator: DigitTemplateCalibrator = DigitTemplateCalibrator(templates_path)
         self.window_hooker: WindowHooker = WindowHooker()
         self.hooked_window: HookedWindow | None = None
@@ -765,9 +773,105 @@ class JoeFishApp:
                 return profile
         return profiles[0]
 
+    def _resolve_templates_path_for_profile(self, profile: GameProfile) -> Path:
+        if self._custom_templates_path:
+            return self._base_templates_path
+        if profile.hud_layout == "golden_dragon_fkj":
+            return self._base_templates_path.with_name("golden_dragon_templates.json")
+        return self._base_templates_path
+
+    def _sync_calibrator_for_profile(self, profile: GameProfile) -> None:
+        primary_mask = (
+            isolate_gold_mask if profile.ocr_mask_mode == "gold" else isolate_entries_mask
+        )
+        seed_path: Path | None = None
+        if profile.hud_layout == "golden_dragon_fkj":
+            candidate = _resolve_config_path("config/golden_dragon_templates.json")
+            if candidate.is_file():
+                seed_path = candidate
+        self.calibrator = DigitTemplateCalibrator(
+            self._resolve_templates_path_for_profile(profile),
+            mask_fn=primary_mask,
+            fallback_path=seed_path,
+        )
+
+    def _apply_profile_layout(
+        self,
+        win_rect: tuple[int, int, int, int],
+        *,
+        seat_index: int | None = None,
+        frame_bgr: object | None = None,
+    ) -> tuple[int, int]:
+        """Compute and save seat ROIs + forbidden click zones for the active platform layout."""
+        seat = seat_index if seat_index is not None else self.boxes.seat_index
+        prof = self.get_selected_profile()
+        if prof.hud_layout == "golden_dragon_fkj":
+            canvas_rect = (
+                WindowHooker.detect_game_canvas(frame_bgr, win_rect)
+                if frame_bgr is not None
+                else win_rect
+            )
+            layout = WindowHooker.golden_dragon_fkj_layout(canvas_rect, seat)
+            self.boxes = SavedBoxes(
+                seat_index=seat,
+                balance_roi=layout["balance_roi"],
+                jackpot_roi=layout["jackpot_roi"],
+                turret_origin=layout["turret_origin"],
+                playfield_roi=layout["playfield_roi"],
+                bet_up_origin=layout["bet_up_origin"],
+                bet_down_origin=layout["bet_down_origin"],
+                bet_badge_roi=layout["bet_badge_roi"],
+                lock_on_origin=layout["lock_on_origin"],
+                forbidden_zones=layout["forbidden_zones"],
+            )
+            self.box_store.save(self.boxes)
+            return layout["turret_origin"]
+
+        turret, entries_roi, major_jp_roi, safe_playfield_roi = WindowHooker.seat_geometry(
+            win_rect, seat
+        )
+        self.boxes = SavedBoxes(
+            seat_index=seat,
+            balance_roi=entries_roi,
+            jackpot_roi=major_jp_roi,
+            turret_origin=turret,
+            playfield_roi=safe_playfield_roi,
+            bet_up_origin=self.boxes.bet_up_origin,
+            bet_down_origin=self.boxes.bet_down_origin,
+            bet_badge_roi=self.boxes.bet_badge_roi,
+            lock_on_origin=self.boxes.lock_on_origin,
+            forbidden_zones=self.boxes.forbidden_zones,
+        )
+        self.box_store.save(self.boxes)
+        return turret
+
+    def auto_map_hud(self, frame_bgr: object | None = None) -> str:
+        """Grab one frame (if needed) and auto-map Balance, Playfield, and Weapon/Whirlpool No-Click Zones."""
+        win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
+        prof = self.get_selected_profile()
+        captured = frame_bgr
+        if captured is None and prof.hud_layout == "golden_dragon_fkj":
+            capturer = FrameCapturer(use_dxgi=self.dxgi_var.get())
+            try:
+                captured = capturer.grab(region=win_rect)
+            except Exception:
+                captured = None
+            finally:
+                capturer.close()
+
+        self._apply_profile_layout(win_rect, seat_index=self.boxes.seat_index, frame_bgr=captured)
+        zone_count = len(self.boxes.forbidden_zones)
+        if prof.hud_layout == "golden_dragon_fkj":
+            msg = f"Auto-mapped Golden Dragon HUD ({zone_count} No-Click Zones)"
+        else:
+            msg = f"Auto-mapped Seat #{self.boxes.seat_index} HUD"
+        self._set_status_message(msg)
+        return msg
+
     def _on_platform_changed(self, _event: tk.Event[tk.Misc]) -> None:
         self._populate_profiles_for_platform(self.platform_var.get())
         prof = self.get_selected_profile()
+        self._sync_calibrator_for_profile(prof)
         arch = self.universal_policy.classify_table(prof.name).short_label
         self._set_status_message(
             f"Profile: {prof.platform} / {prof.room_name} (Bet {prof.default_bet:g})",
@@ -776,6 +880,7 @@ class JoeFishApp:
 
     def _on_profile_changed(self, _event: tk.Event[tk.Misc]) -> None:
         prof = self.get_selected_profile()
+        self._sync_calibrator_for_profile(prof)
         arch = self.universal_policy.classify_table(prof.name).short_label
         self._set_status_message(
             f"Selected: {prof.name} ({prof.room_name})",
@@ -791,21 +896,17 @@ class JoeFishApp:
             self._set_status_message("No visible non-JoeFish windows (>=320x200) found.")
             return None
 
-        turret, entries_roi, major_jp_roi, safe_playfield_roi = WindowHooker.seat_geometry(
-            win.rect, self.boxes.seat_index
-        )
-        self.boxes = SavedBoxes(
-            seat_index=self.boxes.seat_index,
-            balance_roi=entries_roi,
-            jackpot_roi=major_jp_roi,
-            turret_origin=turret,
-            playfield_roi=safe_playfield_roi,
-            bet_up_origin=self.boxes.bet_up_origin,
-            bet_down_origin=self.boxes.bet_down_origin,
-            bet_badge_roi=self.boxes.bet_badge_roi,
-            lock_on_origin=self.boxes.lock_on_origin,
-        )
-        self.box_store.save(self.boxes)
+        captured = None
+        if profile.hud_layout == "golden_dragon_fkj":
+            capturer = FrameCapturer(use_dxgi=self.dxgi_var.get())
+            try:
+                captured = capturer.grab(region=win.rect)
+            except Exception:
+                captured = None
+            finally:
+                capturer.close()
+
+        self._apply_profile_layout(win.rect, seat_index=self.boxes.seat_index, frame_bgr=captured)
         self._set_status_message(f"Hooked: {win.title} ({win.width}x{win.height})")
         return win
 
@@ -815,21 +916,7 @@ class JoeFishApp:
         """Cycle Seat #1 -> #2 -> #3 -> #4 and update turret/Entries/Jackpot/safe playfield ROIs."""
         next_seat = (self.boxes.seat_index % 4) + 1
         win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
-        turret, entries_roi, major_jp_roi, safe_playfield_roi = WindowHooker.seat_geometry(
-            win_rect, next_seat
-        )
-        self.boxes = SavedBoxes(
-            seat_index=next_seat,
-            balance_roi=entries_roi,
-            jackpot_roi=major_jp_roi,
-            turret_origin=turret,
-            playfield_roi=safe_playfield_roi,
-            bet_up_origin=self.boxes.bet_up_origin,
-            bet_down_origin=self.boxes.bet_down_origin,
-            bet_badge_roi=self.boxes.bet_badge_roi,
-            lock_on_origin=self.boxes.lock_on_origin,
-        )
-        self.box_store.save(self.boxes)
+        turret = self._apply_profile_layout(win_rect, seat_index=next_seat)
         self.seat_btn.configure(text=self._seat_button_text())
         self._set_status_message(
             f"Seat #{next_seat} ({SEAT_LABELS[next_seat]}) turret={turret}"
@@ -852,7 +939,7 @@ class JoeFishApp:
         dlg.attributes("-topmost", True)
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("470x575+120+70")
+        dlg.geometry("480x640+120+50")
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self._settings_dialog = dlg
 
@@ -949,7 +1036,7 @@ class JoeFishApp:
         roi_frame.pack(fill=tk.X, pady=(0, 10))
         tk.Label(
             roi_frame,
-            text="Screen ROI & Turret Pickers (1:1 Physical Pixels)",
+            text="Screen ROI, Turret & No-Click Exclusion Zones (1:1 Physical Pixels)",
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Segoe UI", 8, "bold"),
@@ -982,7 +1069,7 @@ class JoeFishApp:
             roi_btns.grid_columnconfigure(col, weight=1)
 
         point_btns = tk.Frame(roi_frame, bg=BG_PANEL)
-        point_btns.pack(fill=tk.X)
+        point_btns.pack(fill=tk.X, pady=(0, 5))
         for col, (lbl, attr) in enumerate(
             (
                 ("Bet + Pos", "bet_up_origin"),
@@ -1005,6 +1092,80 @@ class JoeFishApp:
                 pady=5,
             ).grid(row=0, column=col, sticky="ew", padx=3)
             point_btns.grid_columnconfigure(col, weight=1)
+
+        self.forbidden_status_label = tk.Label(
+            roi_frame,
+            text=self._format_forbidden_zone_status(),
+            bg=BG_PANEL,
+            fg=FG_ACCENT,
+            font=("Consolas", 8),
+            anchor="w",
+        )
+
+        def _refresh_zone_label() -> None:
+            try:
+                self.forbidden_status_label.configure(text=self._format_forbidden_zone_status())
+            except tk.TclError:
+                pass
+
+        def _do_auto_map() -> None:
+            self.auto_map_hud()
+            _refresh_zone_label()
+
+        def _do_clear_zones() -> None:
+            self.clear_forbidden_zones()
+            _refresh_zone_label()
+
+        zone_btns = tk.Frame(roi_frame, bg=BG_PANEL)
+        zone_btns.pack(fill=tk.X, pady=(0, 4))
+        self.auto_map_btn = tk.Button(
+            zone_btns,
+            text="Auto-Map HUD",
+            command=_do_auto_map,
+            bg=TEAL_WEAPON_ON,
+            fg="#ffffff",
+            activebackground=TEAL_WEAPON_ON_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 8, "bold"),
+            pady=5,
+        )
+        self.auto_map_btn.grid(row=0, column=0, sticky="ew", padx=2)
+        self.add_forbidden_btn = tk.Button(
+            zone_btns,
+            text="+ No-Click Zone",
+            command=lambda: self._launch_forbidden_zone_picker(dlg, on_updated=_refresh_zone_label),
+            bg=BG_BTN,
+            fg=FG_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 8, "bold"),
+            pady=5,
+        )
+        self.add_forbidden_btn.grid(row=0, column=1, sticky="ew", padx=2)
+        self.clear_forbidden_btn = tk.Button(
+            zone_btns,
+            text="Clear No-Click",
+            command=_do_clear_zones,
+            bg=SLATE_WEAPON_OFF,
+            fg=FG_PRIMARY,
+            activebackground=SLATE_WEAPON_OFF_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 8, "bold"),
+            pady=5,
+        )
+        self.clear_forbidden_btn.grid(row=0, column=2, sticky="ew", padx=2)
+        for col in range(3):
+            zone_btns.grid_columnconfigure(col, weight=1)
+        self.forbidden_status_label.pack(fill=tk.X, pady=(2, 0))
 
         # 1-Click Calibrate Digits
         cal_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
@@ -1087,6 +1248,16 @@ class JoeFishApp:
         total = summary["total_templates"]
         return f"Covered: {covered}/10 digits ({total} templates)"
 
+    def _format_forbidden_zone_status(self) -> str:
+        prof = self.get_selected_profile()
+        saved_count = len(self.boxes.forbidden_zones)
+        if prof.hud_layout == "golden_dragon_fkj":
+            return (
+                f"No-Click Zones: {max(6, saved_count)} active "
+                "(Tiger/Dragon Weapons, Whirlpool, HUD)"
+            )
+        return f"No-Click Zones: {saved_count} custom (+ default HUD guards)"
+
     def _launch_roi_picker(self, parent: tk.Toplevel, label: str, attr_name: str) -> None:
         def _on_picked(rect: tuple[int, int, int, int]) -> None:
             data = self.boxes.to_dict()
@@ -1096,6 +1267,33 @@ class JoeFishApp:
             self._set_status_message(f"Saved {label}: {rect}")
 
         RoiDragOverlay(parent, label, _on_picked)
+
+    def _launch_forbidden_zone_picker(
+        self,
+        parent: tk.Toplevel,
+        *,
+        on_updated: Callable[[], None] | None = None,
+    ) -> None:
+        def _on_picked(rect: tuple[int, int, int, int]) -> None:
+            data = self.boxes.to_dict()
+            zones = list(data.get("forbidden_zones") or [])
+            zones.append(list(rect))
+            data["forbidden_zones"] = zones
+            self.boxes = SavedBoxes.from_dict(data)
+            self.box_store.save(self.boxes)
+            self._set_status_message(f"Added No-Click Zone #{len(zones)}: {rect}")
+            if on_updated is not None:
+                on_updated()
+
+        RoiDragOverlay(parent, "No-Click Exclusion Zone", _on_picked)
+
+    def clear_forbidden_zones(self) -> None:
+        """Clear user-saved custom no-click exclusion zones (built-in layout guards remain active)."""
+        data = self.boxes.to_dict()
+        data["forbidden_zones"] = []
+        self.boxes = SavedBoxes.from_dict(data)
+        self.box_store.save(self.boxes)
+        self._set_status_message("Cleared custom No-Click Zones (built-in guards remain active).")
 
     def _launch_point_picker(self, parent: tk.Toplevel, label: str, attr_name: str) -> None:
         def _on_picked(pt: tuple[int, int]) -> None:
@@ -1110,7 +1308,13 @@ class JoeFishApp:
     def calibrate_digits_once(self, truth_digits: str) -> str:
         """Capture current Entries ROI and add confirmed digit templates atomically."""
         win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
-        _, default_bal, _, _ = WindowHooker.seat_geometry(win_rect, self.boxes.seat_index)
+        prof = self.get_selected_profile()
+        if prof.hud_layout == "golden_dragon_fkj":
+            default_bal = WindowHooker.golden_dragon_fkj_layout(
+                win_rect, self.boxes.seat_index
+            )["balance_roi"]
+        else:
+            _, default_bal, _, _ = WindowHooker.seat_geometry(win_rect, self.boxes.seat_index)
         bal_roi = self.boxes.balance_roi or default_bal
         capturer = FrameCapturer(use_dxgi=self.dxgi_var.get())
         try:
@@ -1120,8 +1324,16 @@ class JoeFishApp:
 
         if crop is None:
             return "Capture failed"
+        fallback_mask = (
+            isolate_entries_mask if prof.ocr_mask_mode == "gold" else isolate_gold_mask
+        )
         try:
-            added = self.calibrator.add_confirmed_crop(crop, truth_digits)
+            added = self.calibrator.add_confirmed_crop(
+                crop,
+                truth_digits,
+                fallback_mask_fn=fallback_mask,
+                allow_decimal_display=prof.decimal_credit_scale,
+            )
             msg = f"Saved +{added} templates"
             self._set_status_message(msg)
             return msg
@@ -1160,6 +1372,7 @@ class JoeFishApp:
             goal_balance=goal,
             config_path=self.config_path,
             universal_tables_path=self.universal_tables_path,
+            templates_path=self._resolve_templates_path_for_profile(profile),
             profile=profile,
             boxes=self.boxes,
             window_rect=win_rect,

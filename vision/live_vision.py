@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 import math
 import time
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -15,6 +15,7 @@ from vision.neural_onnx import OnnxDigitClassifier
 from vision.template_calibrator import (
     DIGITS,
     DigitTemplateCalibrator,
+    detect_decimal_places,
     isolate_entries_mask,
     isolate_gold_mask,
     isolate_grand_mask,
@@ -47,7 +48,7 @@ def _crop_bgr(frame_bgr: np.ndarray, roi: Rect | None) -> tuple[np.ndarray, int,
 
 
 class LiveGoldChannelOcr:
-    """NCC digit OCR defaulting to bright white Entries/Jackpot masking with optional ONNX check."""
+    """NCC digit OCR supporting white & gold HUD channels with optional ONNX & 2-decimal credit scaling."""
 
     def __init__(
         self,
@@ -56,6 +57,8 @@ class LiveGoldChannelOcr:
         onnx_classifier: OnnxDigitClassifier | None = None,
         neural_enabled: bool = False,
         mask_fn: Callable[[np.ndarray], np.ndarray] = isolate_entries_mask,
+        fallback_mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        allow_decimal_credit_scale: bool = False,
     ) -> None:
         self._calibrator: DigitTemplateCalibrator | None = (
             templates if isinstance(templates, DigitTemplateCalibrator) else None
@@ -71,6 +74,8 @@ class LiveGoldChannelOcr:
         self.onnx_classifier: OnnxDigitClassifier | None = onnx_classifier
         self.neural_enabled: bool = bool(neural_enabled)
         self._mask_fn: Callable[[np.ndarray], np.ndarray] = mask_fn
+        self._fallback_mask_fn: Callable[[np.ndarray], np.ndarray] | None = fallback_mask_fn
+        self.allow_decimal_credit_scale: bool = bool(allow_decimal_credit_scale)
         self._cached_version: int = -1
         self._cached_matrix: np.ndarray | None = None
         self._cached_digit_slices: list[tuple[str, int, int]] = []
@@ -130,48 +135,16 @@ class LiveGoldChannelOcr:
             scores[digit] = best
         return scores
 
-    def read_crop(
+    def _evaluate_glyphs(
         self,
-        crop_bgr: np.ndarray,
+        glyphs: list[Any],
+        used_mask: np.ndarray,
+        tmpl_matrix: np.ndarray,
+        digit_slices: list[tuple[str, int, int]],
         *,
-        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
-        timestamp: float | None = None,
-        source: str = "ocr",
+        ts: float,
+        source: str,
     ) -> BalanceRead:
-        """Read digits from an already-cropped BGR image using isolate_entries_mask by default."""
-        ts = time.monotonic() if timestamp is None else float(timestamp)
-        active_mask_fn = mask_fn or self._mask_fn
-        glyphs = segment_glyphs(active_mask_fn(crop_bgr))
-        if not glyphs:
-            return self.balance_reader.evaluate_digits([], timestamp=ts, source=source)
-
-        tmpl_matrix, digit_slices = self._ensure_template_matrix()
-        if tmpl_matrix is None or not digit_slices:
-            return BalanceRead(
-                value=None,
-                raw_text="",
-                confidence=0.0,
-                runner_up_margin=0.0,
-                abstained=True,
-                abstain_reason="no_templates",
-                has_decimal=False,
-                timestamp=ts,
-                source=source,
-            )
-
-        if len(digit_slices) < 2:
-            return BalanceRead(
-                value=None,
-                raw_text="",
-                confidence=0.0,
-                runner_up_margin=0.0,
-                abstained=True,
-                abstain_reason="insufficient_template_classes",
-                has_decimal=False,
-                timestamp=ts,
-                source=source,
-            )
-
         # Vectorized zero-mean unit-norm batch GEMM: (num_glyphs, 192) @ (192, num_templates)
         g_mat = np.stack([g.patch_16x12.reshape(192) for g in glyphs], axis=0).astype(
             np.float32, copy=False
@@ -223,7 +196,99 @@ class LiveGoldChannelOcr:
 
             digit_scores.append(DigitScore(best_digit, best_score, runner_up_score))
 
-        return self.balance_reader.evaluate_digits(digit_scores, timestamp=ts, source=source)
+        verified = self.balance_reader.evaluate_digits(digit_scores, timestamp=ts, source=source)
+        if (
+            self.allow_decimal_credit_scale
+            and verified.is_valid
+            and verified.value is not None
+            and detect_decimal_places(used_mask) == 2
+        ):
+            scaled = round(verified.value / 100.0, 2)
+            return BalanceRead(
+                value=scaled,
+                raw_text=f"{scaled:.2f}",
+                confidence=verified.confidence,
+                runner_up_margin=verified.runner_up_margin,
+                abstained=False,
+                abstain_reason=None,
+                has_decimal=False,
+                timestamp=verified.timestamp,
+                source=verified.source,
+            )
+        return verified
+
+    def read_crop(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        mask_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        timestamp: float | None = None,
+        source: str = "ocr",
+    ) -> BalanceRead:
+        """Read digits from an already-cropped BGR image using configured primary/fallback masks."""
+        ts = time.monotonic() if timestamp is None else float(timestamp)
+        active_mask_fn = mask_fn or self._mask_fn
+        used_mask = active_mask_fn(crop_bgr)
+        glyphs = segment_glyphs(used_mask)
+        tried_fallback = False
+
+        if not glyphs and self._fallback_mask_fn is not None and mask_fn is None:
+            tried_fallback = True
+            fb_mask = self._fallback_mask_fn(crop_bgr)
+            fb_glyphs = segment_glyphs(fb_mask)
+            if fb_glyphs:
+                used_mask = fb_mask
+                glyphs = fb_glyphs
+
+        if not glyphs:
+            return self.balance_reader.evaluate_digits([], timestamp=ts, source=source)
+
+        tmpl_matrix, digit_slices = self._ensure_template_matrix()
+        if tmpl_matrix is None or not digit_slices:
+            return BalanceRead(
+                value=None,
+                raw_text="",
+                confidence=0.0,
+                runner_up_margin=0.0,
+                abstained=True,
+                abstain_reason="no_templates",
+                has_decimal=False,
+                timestamp=ts,
+                source=source,
+            )
+
+        if len(digit_slices) < 2:
+            return BalanceRead(
+                value=None,
+                raw_text="",
+                confidence=0.0,
+                runner_up_margin=0.0,
+                abstained=True,
+                abstain_reason="insufficient_template_classes",
+                has_decimal=False,
+                timestamp=ts,
+                source=source,
+            )
+
+        primary_read = self._evaluate_glyphs(
+            glyphs, used_mask, tmpl_matrix, digit_slices, ts=ts, source=source
+        )
+        if (
+            not primary_read.is_valid
+            and not tried_fallback
+            and self._fallback_mask_fn is not None
+            and mask_fn is None
+            and active_mask_fn is not self._fallback_mask_fn
+        ):
+            fb_mask = self._fallback_mask_fn(crop_bgr)
+            fb_glyphs = segment_glyphs(fb_mask)
+            if fb_glyphs:
+                fb_read = self._evaluate_glyphs(
+                    fb_glyphs, fb_mask, tmpl_matrix, digit_slices, ts=ts, source=source
+                )
+                if fb_read.is_valid:
+                    return fb_read
+        return primary_read
 
     def read_frame(
         self,

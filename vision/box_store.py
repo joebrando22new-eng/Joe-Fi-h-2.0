@@ -51,9 +51,22 @@ def _validate_point(name: str, value: Any) -> Point | None:
     return (coords[0], coords[1])
 
 
+def _validate_forbidden_zones(value: Any) -> tuple[Rect, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"forbidden_zones must be a list/tuple of rects, got {value!r}")
+    out: list[Rect] = []
+    for idx, item in enumerate(value):
+        rect = _validate_rect(f"forbidden_zones[{idx}]", item)
+        if rect is not None:
+            out.append(rect)
+    return tuple(out)
+
+
 @dataclass
 class SavedBoxes:
-    """Persisted screen-space ROI boxes and turret coordinates for a calibrated table."""
+    """Persisted screen-space ROI boxes, turret coordinates, and no-click forbidden zones."""
 
     seat_index: int = 1
     balance_roi: Rect | None = None
@@ -64,6 +77,7 @@ class SavedBoxes:
     bet_down_origin: Point | None = None
     bet_badge_roi: Rect | None = None
     lock_on_origin: Point | None = None
+    forbidden_zones: tuple[Rect, ...] = ()
 
     def __post_init__(self) -> None:
         self.seat_index = _validate_seat_index(self.seat_index)
@@ -75,6 +89,7 @@ class SavedBoxes:
         self.bet_down_origin = _validate_point("bet_down_origin", self.bet_down_origin)
         self.bet_badge_roi = _validate_rect("bet_badge_roi", self.bet_badge_roi)
         self.lock_on_origin = _validate_point("lock_on_origin", self.lock_on_origin)
+        self.forbidden_zones = _validate_forbidden_zones(self.forbidden_zones)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize boxes into a JSON-compatible dictionary."""
@@ -93,6 +108,8 @@ class SavedBoxes:
             data["bet_badge_roi"] = list(self.bet_badge_roi)
         if self.lock_on_origin is not None:
             data["lock_on_origin"] = list(self.lock_on_origin)
+        if self.forbidden_zones:
+            data["forbidden_zones"] = [list(r) for r in self.forbidden_zones]
         return data
 
     @classmethod
@@ -110,6 +127,7 @@ class SavedBoxes:
             bet_down_origin=data.get("bet_down_origin"),
             bet_badge_roi=data.get("bet_badge_roi"),
             lock_on_origin=data.get("lock_on_origin"),
+            forbidden_zones=data.get("forbidden_zones") or (),
         )
 
 

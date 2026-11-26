@@ -43,6 +43,9 @@ class GameProfile:
     min_bet: float = 5.0
     max_bet: float = 100.0
     allowed_bets: tuple[float, ...] = DEFAULT_ALLOWED_BETS
+    hud_layout: str = "standard"
+    ocr_mask_mode: str = "auto"
+    decimal_credit_scale: bool = False
 
 
 PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
@@ -173,15 +176,39 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
     "Golden Dragon": [
         GameProfile(
             platform="Golden Dragon",
+            name="Fortune King Jackpot",
+            table_fingerprint="golden_dragon_fortune_king_jackpot",
+            room_name="Jackpot Room",
+            default_bet=5.0,
+            window_title_hints=(
+                "Fortune King Jackpot",
+                "Fortune King",
+                "Golden Dragon",
+                "GoldenDragon",
+                "GD City",
+            ),
+            table_id=1,
+            min_bet=5.0,
+            max_bet=200.0,
+            allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
+        ),
+        GameProfile(
+            platform="Golden Dragon",
             name="Golden Ocean",
             table_fingerprint="golden_dragon_golden_ocean_bet5",
             room_name="Newbie Room",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "GD City", "Golden Ocean"),
-            table_id=1,
+            table_id=2,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
         GameProfile(
             platform="Golden Dragon",
@@ -190,10 +217,13 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
             room_name="Dragon Hall",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "Thunder Dragon"),
-            table_id=2,
+            table_id=3,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
         GameProfile(
             platform="Golden Dragon",
@@ -202,10 +232,13 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
             room_name="Main Room",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "King of Crab"),
-            table_id=3,
+            table_id=4,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
         GameProfile(
             platform="Golden Dragon",
@@ -214,10 +247,13 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
             room_name="Main Room",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "Dinosaur Party"),
-            table_id=4,
+            table_id=5,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
         GameProfile(
             platform="Golden Dragon",
@@ -226,10 +262,13 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
             room_name="Feature Room",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "Zombie Awaken"),
-            table_id=5,
+            table_id=6,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
         GameProfile(
             platform="Golden Dragon",
@@ -238,10 +277,13 @@ PLATFORM_PROFILES: dict[str, list[GameProfile]] = {
             room_name="Main Room",
             default_bet=5.0,
             window_title_hints=("Golden Dragon", "GoldenDragon", "Circus"),
-            table_id=6,
+            table_id=7,
             min_bet=5.0,
             max_bet=200.0,
             allowed_bets=DEFAULT_ALLOWED_BETS,
+            hud_layout="golden_dragon_fkj",
+            ocr_mask_mode="gold",
+            decimal_credit_scale=True,
         ),
     ],
     "Orion Stars": [

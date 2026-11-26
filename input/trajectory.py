@@ -100,6 +100,17 @@ class TurretCursorController:
     def current_pos(self) -> tuple[float, float] | None:
         return self._current_pos
 
+    @staticmethod
+    def _in_forbidden(
+        x: float,
+        y: float,
+        forbidden_zones: tuple[Bounds, ...] | list[Bounds],
+    ) -> bool:
+        for z in forbidden_zones:
+            if float(z[0]) <= x <= float(z[2]) and float(z[1]) <= y <= float(z[3]):
+                return True
+        return False
+
     def jitter_target_point(
         self,
         aim_x: float,
@@ -107,6 +118,7 @@ class TurretCursorController:
         *,
         hitbox_radius_px: float = 20.0,
         bounds: Bounds | None = None,
+        forbidden_zones: tuple[Bounds, ...] | list[Bounds] = (),
     ) -> tuple[float, float]:
         """Apply bounded Gaussian dispersion strictly within the inner 65% of the target hitbox."""
         ax, ay = float(aim_x), float(aim_y)
@@ -129,6 +141,11 @@ class TurretCursorController:
             x1, y1, x2, y2 = (float(v) for v in bounds)
             jx = max(x1, min(x2, jx))
             jy = max(y1, min(y2, jy))
+            ax = max(x1, min(x2, ax))
+            ay = max(y1, min(y2, ay))
+
+        if forbidden_zones and self._in_forbidden(jx, jy, forbidden_zones):
+            jx, jy = ax, ay
         return (round(jx, 2), round(jy, 2))
 
     def compute_switch_delay_s(self, target_id: int | None) -> float:
@@ -241,6 +258,7 @@ class TurretCursorController:
         hitbox_radius_px: float = 20.0,
         turret_origin: tuple[float, float] | None = None,
         bounds: Bounds | None = None,
+        forbidden_zones: tuple[Bounds, ...] | list[Bounds] = (),
         hold_s: float = 0.015,
         stop_event: threading.Event | None = None,
         click_fn: Callable[[float, float, float], bool] | None = None,
@@ -251,14 +269,21 @@ class TurretCursorController:
         if stop_event is not None and stop_event.is_set():
             return (False, float(aim_x), float(aim_y))
 
+        fx, fy = self.jitter_target_point(
+            aim_x,
+            aim_y,
+            hitbox_radius_px=hitbox_radius_px,
+            bounds=bounds,
+            forbidden_zones=forbidden_zones,
+        )
+        # Hard last-line safety gate: never click inside any forbidden HUD / weapon / whirlpool zone.
+        if forbidden_zones and self._in_forbidden(fx, fy, forbidden_zones):
+            return (False, fx, fy)
+
         switch_s = self.compute_switch_delay_s(target_id)
         if switch_s > 0.0:
             if not self._interruptible_sleep(switch_s, stop_event, sleep_fn):
-                return (False, float(aim_x), float(aim_y))
-
-        fx, fy = self.jitter_target_point(
-            aim_x, aim_y, hitbox_radius_px=hitbox_radius_px, bounds=bounds
-        )
+                return (False, fx, fy)
 
         start = self._current_pos or _get_cursor_pos()
         mover = move_fn if move_fn is not None else set_cursor_pos

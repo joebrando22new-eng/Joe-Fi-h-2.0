@@ -45,10 +45,18 @@ class FireCommand:
     hitbox_radius_px: float = 20.0
     turret_origin: tuple[float, float] | None = None
     bounds: Bounds | None = None
+    forbidden_zones: tuple[Bounds, ...] = ()
     expiry_s: float = 0.15
     hold_s: float = 0.015
     pre_clicks: tuple[tuple[float, float], ...] = ()
     on_executed: Callable[[bool, float, float], None] | None = None
+
+
+def _in_forbidden_zones(x: float, y: float, zones: tuple[Bounds, ...]) -> bool:
+    for z in zones:
+        if float(z[0]) <= x <= float(z[2]) and float(z[1]) <= y <= float(z[3]):
+            return True
+    return False
 
 
 class AsyncInputExecutor:
@@ -169,6 +177,18 @@ class AsyncInputExecutor:
                             pass
                     continue
 
+                # Hard safety check on target aim point before any click emission.
+                if cmd.forbidden_zones and _in_forbidden_zones(
+                    cmd.aim_x, cmd.aim_y, cmd.forbidden_zones
+                ):
+                    self.aborted_count += 1
+                    if cmd.on_executed is not None:
+                        try:
+                            cmd.on_executed(False, cmd.aim_x, cmd.aim_y)
+                        except Exception:
+                            pass
+                    continue
+
                 # Optional pre-clicks (e.g., turret bet steps or Lock-On button) before shot.
                 aborted = False
                 if not self._dry_run and cmd.pre_clicks:
@@ -199,6 +219,7 @@ class AsyncInputExecutor:
                         hitbox_radius_px=cmd.hitbox_radius_px,
                         turret_origin=cmd.turret_origin,
                         bounds=cmd.bounds,
+                        forbidden_zones=cmd.forbidden_zones,
                         hold_s=cmd.hold_s,
                         stop_event=self._abort_view,  # type: ignore[arg-type]
                         click_fn=lambda x, y, _h: bool(self._click_fn(x, y)),
