@@ -205,6 +205,98 @@ class BallisticsSolver:
 
         return None
 
+    @staticmethod
+    def scaled_speed_for_width(playfield_width: float, base_speed_1360: float = 1200.0) -> float:
+        """Scale projectile speed linearly to current playfield width relative to 1360px baseline."""
+        w = max(320.0, float(playfield_width))
+        return max(300.0, float(base_speed_1360) * (w / 1360.0))
+
+    def solve_bounce_candidates(
+        self,
+        origin_x: float,
+        origin_y: float,
+        target: TargetState,
+        rtt_ms: float,
+        bounds: Bounds,
+    ) -> list[tuple[str, InterceptPoint, InterceptPoint, float]]:
+        """Return valid 1-bounce ``(wall, wall_pt, target_impact_pt, total_dist)`` options sorted shortest-first."""
+        if self.max_bounces < 1:
+            return []
+        x1, y1, x2, y2 = (float(v) for v in bounds)
+        if x2 <= x1 or y2 <= y1:
+            return []
+        norm_bounds = (x1, y1, x2, y2)
+
+        ox, oy = float(origin_x), float(origin_y)
+        vx, vy = float(target.vx), float(target.vy)
+        latency_s = max(0.0, (float(rtt_ms) + self.lead_bias_ms) / 1000.0)
+        px_tau = float(target.x) + vx * latency_s
+        py_tau = float(target.y) + vy * latency_s
+
+        results: list[tuple[str, InterceptPoint, InterceptPoint, float]] = []
+        for wall in ("left", "right", "top", "bottom"):
+            if wall == "left":
+                if ox <= x1 + 1e-6:
+                    continue
+                m_px = 2.0 * x1 - px_tau
+                t_b = self._flight_time_s(m_px - ox, py_tau - oy, -vx, vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, norm_bounds)
+                denom = (2.0 * x1 - ix) - ox
+                if abs(denom) <= 1e-9:
+                    continue
+                u = (x1 - ox) / denom
+                if not (0.0 <= u <= 1.0):
+                    continue
+                wall_pt = InterceptPoint(x1, max(y1, min(y2, oy + u * (iy - oy))))
+            elif wall == "right":
+                if ox >= x2 - 1e-6:
+                    continue
+                m_px = 2.0 * x2 - px_tau
+                t_b = self._flight_time_s(m_px - ox, py_tau - oy, -vx, vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, norm_bounds)
+                denom = (2.0 * x2 - ix) - ox
+                if abs(denom) <= 1e-9:
+                    continue
+                u = (x2 - ox) / denom
+                if not (0.0 <= u <= 1.0):
+                    continue
+                wall_pt = InterceptPoint(x2, max(y1, min(y2, oy + u * (iy - oy))))
+            elif wall == "top":
+                if oy <= y1 + 1e-6:
+                    continue
+                m_py = 2.0 * y1 - py_tau
+                t_b = self._flight_time_s(px_tau - ox, m_py - oy, vx, -vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, norm_bounds)
+                denom = (2.0 * y1 - iy) - oy
+                if abs(denom) <= 1e-9:
+                    continue
+                u = (y1 - oy) / denom
+                if not (0.0 <= u <= 1.0):
+                    continue
+                wall_pt = InterceptPoint(max(x1, min(x2, ox + u * (ix - ox))), y1)
+            else:
+                if oy >= y2 - 1e-6:
+                    continue
+                m_py = 2.0 * y2 - py_tau
+                t_b = self._flight_time_s(px_tau - ox, m_py - oy, vx, -vy)
+                ix, iy = self._clamp_to_bounds(px_tau + vx * t_b, py_tau + vy * t_b, norm_bounds)
+                denom = (2.0 * y2 - iy) - oy
+                if abs(denom) <= 1e-9:
+                    continue
+                u = (y2 - oy) / denom
+                if not (0.0 <= u <= 1.0):
+                    continue
+                wall_pt = InterceptPoint(max(x1, min(x2, ox + u * (ix - ox))), y2)
+
+            impact_pt = InterceptPoint(ix, iy)
+            total_dist = math.hypot(wall_pt.x - ox, wall_pt.y - oy) + math.hypot(
+                impact_pt.x - wall_pt.x, impact_pt.y - wall_pt.y
+            )
+            results.append((wall, wall_pt, impact_pt, total_dist))
+
+        results.sort(key=lambda item: item[3])
+        return results
+
     def solve_intercept(
         self,
         origin_x: float,

@@ -13,6 +13,8 @@ from pathlib import Path
 import sys
 from typing import Any, Iterable, Mapping
 
+from policy.vulture import VultureEvaluator
+
 
 class TableArchetype(str, Enum):
     """Five universal arcade fish-table behavioral archetypes."""
@@ -64,6 +66,10 @@ class EngageObservation:
     cluster_size: int = 1
     is_boss_target: bool = False
     table_name: str = ""
+    weapon_switching_enabled: bool = True
+    external_damage_score: float = 0.0
+    time_to_exit_s: float | None = None
+    estimated_ttk_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +264,7 @@ class UniversalTablePolicy:
 
         self.active_archetype: TableArchetype = _coerce_archetype(active_archetype)
         self._bullets_by_target: dict[int, int] = {}
+        self._vulture_evaluator = VultureEvaluator()
 
     def _load_config(self, path: Path) -> None:
         raw_text = path.read_text(encoding="utf-8")
@@ -404,7 +411,7 @@ class UniversalTablePolicy:
         fired = self.bullets_fired(observation.target_id)
 
         # 1. Free AOE weapon override: ignores exit timer, bullet cap, and fires at 0.0 cost.
-        if observation.free_aoe_weapon_active:
+        if observation.free_aoe_weapon_active and observation.weapon_switching_enabled:
             rule = self.get_rule(base_archetype)
             return EngageDecision(
                 allow_fire=True,
@@ -457,7 +464,27 @@ class UniversalTablePolicy:
                 recovery_active=recovery_active,
             )
 
-        # 5. Soften timer & vulture bet escalation (clamped to schooling_farm 5 Entries in recovery).
+        # 4b. Geometric Time-to-Exit (TTE) vs. Estimated Time to Kill (ETK) sunk-cost cutoff.
+        if (
+            observation.time_to_exit_s is not None
+            and observation.estimated_ttk_s is not None
+            and math.isfinite(float(observation.time_to_exit_s))
+            and math.isfinite(float(observation.estimated_ttk_s))
+            and float(observation.estimated_ttk_s) > float(observation.time_to_exit_s) * 0.85
+        ):
+            return EngageDecision(
+                allow_fire=False,
+                desired_bet_entries=0.0,
+                archetype=effective_archetype,
+                effective_label=effective_label,
+                reason="ETK_EXCEEDS_TIME_TO_EXIT",
+                bullets_fired_on_target=fired,
+                max_bullets_for_target=rule.max_bullets_per_target,
+                recovery_active=recovery_active,
+            )
+
+        # 5. Soften timer & evidence-based vulture escalation (clamped to schooling_farm 5 Entries
+        #    in recovery or locked to fixed base cannon when weapon_switching_enabled is False).
         if recovery_active:
             desired_bet = rule.base_bet_entries
             vulture_active = False
@@ -466,21 +493,33 @@ class UniversalTablePolicy:
                 if bal < self.recovery_mode_threshold_entries
                 else "RECOVERY_COLD_PHASE_CLAMP"
             )
-        elif rule.soften_seconds <= 0.0 or seconds_alive >= rule.soften_seconds:
-            desired_bet = rule.vulture_bet_entries
-            vulture_active = rule.vulture_bet_entries > rule.base_bet_entries
-            if bal >= self.surplus_unlock_threshold_entries and phase_upper == "HOT":
-                mult = max(1.0, min(1.5, float(observation.cusum_multiplier)))
-                desired_bet = min(self.max_room_bet_entries, desired_bet * mult)
-                reason = "SURPLUS_HOT_VULTURE"
-            elif vulture_active:
-                reason = "VULTURE_ENGAGE"
-            else:
-                reason = "SCHOOLING_ENGAGE"
-        else:
+        elif not observation.weapon_switching_enabled:
             desired_bet = rule.base_bet_entries
             vulture_active = False
-            reason = "SOFTEN_CHIP"
+            reason = "FIXED_WEAPON_ENGAGE"
+        else:
+            vulture_signal = self._vulture_evaluator.evaluate(
+                seconds_alive=seconds_alive,
+                soften_seconds=rule.soften_seconds,
+                external_damage_score=observation.external_damage_score,
+            )
+            if vulture_signal.is_softened:
+                desired_bet = rule.vulture_bet_entries
+                vulture_active = rule.vulture_bet_entries > rule.base_bet_entries
+                if bal >= self.surplus_unlock_threshold_entries and phase_upper == "HOT":
+                    mult = max(1.0, min(1.5, float(observation.cusum_multiplier)))
+                    desired_bet = min(self.max_room_bet_entries, desired_bet * mult)
+                    reason = "SURPLUS_HOT_VULTURE"
+                elif vulture_active and vulture_signal.reason == "RIVAL_DAMAGE_CONFIRMED":
+                    reason = "RIVAL_DAMAGE_VULTURE"
+                elif vulture_active:
+                    reason = "VULTURE_ENGAGE"
+                else:
+                    reason = "SCHOOLING_ENGAGE"
+            else:
+                desired_bet = rule.base_bet_entries
+                vulture_active = False
+                reason = "SOFTEN_CHIP"
 
         desired_bet = max(self.min_bet_entries, min(self.max_room_bet_entries, desired_bet))
         return EngageDecision(

@@ -90,6 +90,11 @@ class TargetState:
     timestamp: float = 0.0
     track_age_frames: int = 0
     ricochet_bounces: int = 0
+    species_id: str = "unknown"
+    hitbox_radius_px: float = 20.0
+    missed_frames: int = 0
+    external_damage_score: float = 0.0
+    is_feature_weapon: bool = False
 
 
 @dataclass

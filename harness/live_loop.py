@@ -15,17 +15,22 @@ from budget.policy import BudgetPolicyEngine
 from capture.dxgi import FrameCapturer
 from capture.window_hook import WindowHooker
 from config.profiles import GameProfile, get_default_profile, load_learned_params
+from harness.pipeline import AsyncInputExecutor, FireCommand
 from harness.types import JoeFishConfig, SessionState, TargetState
 from harness.wire import resolve_bundled_path
 from input.emit import click_screen
+from input.trajectory import TurretCursorController
 from policy.adaptive_controller import OnTheFlyAdaptiveController
-from policy.archetypes import EngageObservation, UniversalTablePolicy
+from policy.archetypes import EngageObservation, TableArchetype, UniversalTablePolicy
 from policy.cusum import PageHinkleyCusum
 from policy.pacing import HumanPacingScheduler
 from policy.preplay_cusum import PrePlayCusumIdentifier
 from policy.rl_policy import RlPolicyWrapper
+from predict.aoe_solver import AoeClusterSolver
 from predict.ballistics import BallisticsSolver, RollingRttEstimator
+from predict.targeting_math import EtkEvaluator, LosAnalyzer
 from safety.provenance import compute_tree_fingerprint, load_and_verify_config
+from safety.scene_guard import SceneGuard, SceneState
 from safety.session_fsm import JoeFishSessionFsm
 from telemetry.debrief import write_session_debrief
 from telemetry.history_store import CusumLogRecord, PersistentHistoryStore
@@ -33,7 +38,9 @@ from telemetry.journal import TelemetryJournal
 from tools.recursive_tuner import EvaluationMetrics, run_recursive_improvement_step
 from vision.balance_reader import VerifiedBalanceReader
 from vision.box_store import PersistedBoxStore, SavedBoxes
-from vision.live_vision import JackpotOcrReader, LiveGoldChannelOcr, MotionTargetDetector
+from vision.entity_detector import OnnxFishDetector
+from vision.feature_hud import ActiveFeatureState, FeatureWeaponDetector, RivalFireDetector
+from vision.live_vision import JackpotOcrReader, LiveGoldChannelOcr
 from vision.neural_onnx import OnnxDigitClassifier
 from vision.template_calibrator import DigitTemplateCalibrator
 
@@ -73,6 +80,9 @@ class LiveStatusSnapshot:
     loop_ms: float = 0.0
     ocr_valid_reads: int = 0
     ocr_abstained_reads: int = 0
+    weapon_switching_enabled: bool = True
+    scene_state: str = SceneState.IN_GAME.value
+    active_feature: str = "NONE"
 
 
 class _CentroidAgeTracker:
@@ -127,7 +137,8 @@ class _CentroidAgeTracker:
 class _PendingShotLedger:
     """Tracks in-flight wagers across multi-shot bursts without dropping stakes or poisoning RTT."""
 
-    def __init__(self) -> None:
+    def __init__(self, settle_timeout_s: float = BREAK_EVEN_SETTLE_TIMEOUT_S) -> None:
+        self.settle_timeout_s: float = max(0.1, float(settle_timeout_s))
         self.baseline_balance: float = 0.0
         self.pending_wager: float = 0.0
         self.pending_shots: int = 0
@@ -151,6 +162,7 @@ class _PendingShotLedger:
         *,
         new_balance: float,
         now: float,
+        settle_timeout_s: float | None = None,
     ) -> tuple[float, float, int, float | None] | None:
         """Settle pending shots on verified balance delta or break-even timeout.
 
@@ -159,8 +171,9 @@ class _PendingShotLedger:
         if not self.has_pending or self.first_dispatch_ts is None or self.last_dispatch_ts is None:
             return None
 
+        timeout_s = self.settle_timeout_s if settle_timeout_s is None else max(0.1, float(settle_timeout_s))
         delta_changed = abs(float(new_balance) - self.baseline_balance) > 1e-6
-        timed_out_breakeven = (float(now) - self.last_dispatch_ts) >= BREAK_EVEN_SETTLE_TIMEOUT_S
+        timed_out_breakeven = (float(now) - self.last_dispatch_ts) >= timeout_s
         if not delta_changed and not timed_out_breakeven:
             return None
 
@@ -235,6 +248,15 @@ class ContinuousSessionRunner:
         hard_stop_loss_balance: float | None = None,
         trailing_activation_balance: float | None = None,
         trailing_drop_percent: float | None = None,
+        weapon_switching_enabled: bool = True,
+        hooked_hwnd: int | None = None,
+        entity_catalog_path: str | Path = "config/entity_catalog.json",
+        smooth_cursor: bool = False,
+        async_input: bool = False,
+        ocr_stale_timeout_s: float = 6.0,
+        settle_timeout_s: float = BREAK_EVEN_SETTLE_TIMEOUT_S,
+        focus_check_fn: Callable[[int | None], tuple[bool, tuple[int, int, int, int] | None]]
+        | None = None,
     ) -> None:
         self.root: Path = (
             Path(root).resolve()
@@ -248,6 +270,7 @@ class ContinuousSessionRunner:
         self.profile: GameProfile = profile or get_default_profile()
         self.learned_params_path: Path = Path(learned_params_path)
         self.universal_tables_path: Path = resolve_bundled_path(universal_tables_path)
+        self.entity_catalog_path: Path = resolve_bundled_path(entity_catalog_path)
         self.learned_generation, self.learned_params = load_learned_params(self.learned_params_path)
 
         # Apply profile and UI overrides without touching Tier-1 safety floors.
@@ -305,6 +328,17 @@ class ContinuousSessionRunner:
         self.trailing_drop_percent: float | None = (
             None if trailing_drop_percent is None else float(trailing_drop_percent)
         )
+        self.hooked_hwnd: int | None = hooked_hwnd
+        self.smooth_cursor: bool = bool(smooth_cursor)
+        self.async_input: bool = bool(async_input)
+        self.ocr_stale_timeout_s: float = max(0.25, float(ocr_stale_timeout_s))
+        self.settle_timeout_s: float = max(0.1, float(settle_timeout_s))
+        self._focus_check_fn: Callable[
+            [int | None], tuple[bool, tuple[int, int, int, int] | None]
+        ] = focus_check_fn or WindowHooker.is_foreground_and_rect
+        self._weapon_switching_event = threading.Event()
+        if weapon_switching_enabled:
+            self._weapon_switching_event.set()
 
         self.templates_path: Path = Path(templates_path)
         self.boxes_path: Path = Path(boxes_path)
@@ -339,11 +373,127 @@ class ContinuousSessionRunner:
             stake=self.base_bet,
             seat_index=self.boxes.seat_index,
             status_message="Initialized",
+            weapon_switching_enabled=self._weapon_switching_event.is_set(),
         )
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def weapon_switching_enabled(self) -> bool:
+        """Return True when automatic weapon/bet-tier switching is active."""
+        return self._weapon_switching_event.is_set()
+
+    def set_weapon_switching(self, enabled: bool) -> None:
+        """Toggle automatic weapon/bet-tier switching live (thread-safe)."""
+        if enabled:
+            self._weapon_switching_event.set()
+        else:
+            self._weapon_switching_event.clear()
+
+    def _plan_turret_weapon_switch(
+        self,
+        *,
+        current_stake: float,
+        target_stake: float,
+        allowed_bets: tuple[float, ...],
+        journal: TelemetryJournal,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        """Compute stepped turret bet target and physical +/- button click coordinates."""
+        if abs(target_stake - current_stake) <= 1e-6 or target_stake <= 0.0:
+            return current_stake, []
+        if not self.weapon_switching_enabled or not allowed_bets:
+            return current_stake, []
+
+        cur_idx = min(range(len(allowed_bets)), key=lambda i: abs(allowed_bets[i] - current_stake))
+        tgt_idx = min(range(len(allowed_bets)), key=lambda i: abs(allowed_bets[i] - target_stake))
+        delta_steps = tgt_idx - cur_idx
+        if delta_steps == 0:
+            return allowed_bets[tgt_idx], []
+
+        btn_pos = self.boxes.bet_up_origin if delta_steps > 0 else self.boxes.bet_down_origin
+        planned_clicks: list[tuple[float, float]] = []
+        if btn_pos is not None and not self.dry_run:
+            planned_clicks = [(float(btn_pos[0]), float(btn_pos[1]))] * abs(delta_steps)
+
+        journal.log_event(
+            "WEAPON_SWITCH",
+            {
+                "from_stake": allowed_bets[cur_idx],
+                "to_stake": allowed_bets[tgt_idx],
+                "steps_delta": delta_steps,
+                "clicks_emitted": len(planned_clicks),
+            },
+            state=self.fsm.state.value,
+        )
+        return allowed_bets[tgt_idx], planned_clicks
+
+    def _sync_turret_weapon(
+        self,
+        *,
+        current_stake: float,
+        target_stake: float,
+        allowed_bets: tuple[float, ...],
+        journal: TelemetryJournal,
+    ) -> float:
+        """Synchronously step physical turret weapon (+/-) when async input is disabled."""
+        next_stake, clicks = self._plan_turret_weapon_switch(
+            current_stake=current_stake,
+            target_stake=target_stake,
+            allowed_bets=allowed_bets,
+            journal=journal,
+        )
+        for px, py in clicks:
+            if self.fsm.is_estop_latched or self._stop_event.is_set():
+                break
+            if self._click_fn(px, py):
+                self._stop_event.wait(0.04)
+        return next_stake
+
+    def _reanchor_boxes_for_rect(
+        self,
+        old_rect: tuple[int, int, int, int],
+        new_rect: tuple[int, int, int, int],
+    ) -> None:
+        """Translate or proportionally scale custom calibrated ROIs/points when window moves/resizes."""
+        ox1, oy1, ox2, oy2 = old_rect
+        nx1, ny1, nx2, ny2 = new_rect
+        ow = max(1, ox2 - ox1)
+        oh = max(1, oy2 - oy1)
+        nw = max(1, nx2 - nx1)
+        nh = max(1, ny2 - ny1)
+        sx = float(nw) / float(ow)
+        sy = float(nh) / float(oh)
+
+        def _remap_pt(pt: tuple[int, int] | None) -> tuple[int, int] | None:
+            if pt is None:
+                return None
+            return (
+                int(round(nx1 + (pt[0] - ox1) * sx)),
+                int(round(ny1 + (pt[1] - oy1) * sy)),
+            )
+
+        def _remap_rect(rect: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
+            if rect is None:
+                return None
+            rx1 = int(round(nx1 + (rect[0] - ox1) * sx))
+            ry1 = int(round(ny1 + (rect[1] - oy1) * sy))
+            rx2 = max(rx1 + 1, int(round(nx1 + (rect[2] - ox1) * sx)))
+            ry2 = max(ry1 + 1, int(round(ny1 + (rect[3] - oy1) * sy)))
+            return (rx1, ry1, rx2, ry2)
+
+        self.boxes = SavedBoxes(
+            seat_index=self.boxes.seat_index,
+            balance_roi=_remap_rect(self.boxes.balance_roi),
+            jackpot_roi=_remap_rect(self.boxes.jackpot_roi),
+            turret_origin=_remap_pt(self.boxes.turret_origin),
+            playfield_roi=_remap_rect(self.boxes.playfield_roi),
+            bet_up_origin=_remap_pt(self.boxes.bet_up_origin),
+            bet_down_origin=_remap_pt(self.boxes.bet_down_origin),
+            bet_badge_roi=_remap_rect(self.boxes.bet_badge_roi),
+            lock_on_origin=_remap_pt(self.boxes.lock_on_origin),
+        )
 
     def get_snapshot(self) -> LiveStatusSnapshot:
         with self._status_lock:
@@ -604,11 +754,25 @@ class ContinuousSessionRunner:
         detector = (
             self._injected_detector
             if self._injected_detector is not None
-            else MotionTargetDetector()
+            else OnnxFishDetector(catalog_path=self.entity_catalog_path)
         )
+        feature_detector = FeatureWeaponDetector()
+        rival_detector = RivalFireDetector()
+        scene_guard = SceneGuard(ocr_stale_timeout_s=self.ocr_stale_timeout_s)
+        los_analyzer = LosAnalyzer()
+        etk_evaluator = EtkEvaluator()
+        aoe_solver = AoeClusterSolver()
+
+        turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois()
+        win_origin = (self.window_rect[0], self.window_rect[1])
+        bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
+        jp_roi_local = self._to_local_roi(jp_roi_screen, win_origin)
+        pf_roi_local = self._to_local_roi(pf_roi_screen, win_origin)
 
         rtt_estimator = RollingRttEstimator()
+        pf_width_px = max(320.0, float(pf_roi_screen[2] - pf_roi_screen[0]))
         ballistics = BallisticsSolver(
+            projectile_speed_px_s=BallisticsSolver.scaled_speed_for_width(pf_width_px),
             max_bounces=self.config.max_ricochet_bounces,
             lead_bias_ms=lead_bias_ms,
         )
@@ -672,11 +836,21 @@ class ContinuousSessionRunner:
             trailing_drop_percent=resolved_trailing_drop,
         )
 
-        turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = self._resolve_rois()
-        win_origin = (self.window_rect[0], self.window_rect[1])
-        bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
-        jp_roi_local = self._to_local_roi(jp_roi_screen, win_origin)
-        pf_roi_local = self._to_local_roi(pf_roi_screen, win_origin)
+        cursor_controller = TurretCursorController() if self.smooth_cursor else None
+        input_executor: AsyncInputExecutor | None = (
+            AsyncInputExecutor(
+                fsm=self.fsm,
+                click_fn=self._click_fn,
+                cursor_controller=cursor_controller,
+                smooth_cursor=self.smooth_cursor,
+                dry_run=self.dry_run,
+                stop_event=self._stop_event,
+            )
+            if self.async_input
+            else None
+        )
+        if input_executor is not None:
+            input_executor.start()
 
         # Pre-play Q-Sum estimation from persisted table history before firing.
         preplay_snapshots = history.fetch_preplay_snapshots(
@@ -695,6 +869,9 @@ class ContinuousSessionRunner:
                 "snapshot_count": preplay_report.snapshot_count,
                 "archetype": table_archetype.value,
                 "enforce_guardrails": enforce_guardrails,
+                "weapon_switching_enabled": self.weapon_switching_enabled,
+                "smooth_cursor": self.smooth_cursor,
+                "async_input": self.async_input,
             },
             state=self.fsm.state.value,
         )
@@ -711,15 +888,21 @@ class ContinuousSessionRunner:
             cusum_phase=preplay_report.phase,
         )
         last_stake = self.base_bet
+        current_weapon_stake = self.base_bet
         last_cadence_ms = 220.0
         total_wagered = 0.0
         total_returned = 0.0
         ocr_valid_reads = 0
         ocr_abstained_reads = 0
+        last_valid_ocr_ts: float | None = None
+        last_bet_badge_ts: float = 0.0
         ema_loop_ms = 0.0
         last_abstain_log_ts = 0.0
+        active_feature_state = ActiveFeatureState()
+        current_scene_state: str = SceneState.IN_GAME.value
+        locked_boss_ids: set[int] = set()
 
-        pending_ledger = _PendingShotLedger()
+        pending_ledger = _PendingShotLedger(settle_timeout_s=self.settle_timeout_s)
         centroid_tracker = _CentroidAgeTracker()
         latest_targets_screen: list[TargetState] = []
         last_detected_frame_id = -1
@@ -744,6 +927,25 @@ class ContinuousSessionRunner:
                     stop_reason = "MANUAL_DISARM"
                     break
 
+                # 0. Live foreground HWND & dynamic window-rect guard.
+                window_focused = True
+                if self.hooked_hwnd is not None:
+                    window_focused, live_rect = self._focus_check_fn(self.hooked_hwnd)
+                    if live_rect is not None and live_rect != self.window_rect:
+                        old_rect = self.window_rect
+                        self.window_rect = live_rect
+                        self._reanchor_boxes_for_rect(old_rect, live_rect)
+                        turret_origin, bal_roi_screen, jp_roi_screen, pf_roi_screen = (
+                            self._resolve_rois()
+                        )
+                        win_origin = (self.window_rect[0], self.window_rect[1])
+                        bal_roi_local = self._to_local_roi(bal_roi_screen, win_origin)
+                        jp_roi_local = self._to_local_roi(jp_roi_screen, win_origin)
+                        pf_roi_local = self._to_local_roi(pf_roi_screen, win_origin)
+                        ballistics.projectile_speed_px_s = BallisticsSolver.scaled_speed_for_width(
+                            max(320.0, float(pf_roi_screen[2] - pf_roi_screen[0]))
+                        )
+
                 # 1. Capture frame with 2.0s unchanged-frame reuse & mss failover on >=2 errors.
                 frame, is_fresh_frame = self._capture_with_failover(cap_state, journal, now)
                 if (
@@ -761,6 +963,7 @@ class ContinuousSessionRunner:
                     break
 
                 # 2. Live OCR: read-only jackpot banner + auto-sync Entries -> multi-shot ledger, RTT, CUSUM.
+                frame_ocr_abstained = False
                 if frame is not None:
                     if self.jackpot_ocr_enabled:
                         jp_read = jackpot_reader.read_frame(frame, jp_roi_local, timestamp=now)
@@ -778,6 +981,7 @@ class ContinuousSessionRunner:
                         bal_read = ocr.read_frame(frame, bal_roi_local, timestamp=now)
                         if bal_read.is_valid and bal_read.value is not None:
                             ocr_valid_reads += 1
+                            last_valid_ocr_ts = now
                             new_bal = float(bal_read.value)
                             journal.log_balance_read(
                                 source="balance_ocr",
@@ -800,6 +1004,7 @@ class ContinuousSessionRunner:
                             current_balance = new_bal
                         else:
                             ocr_abstained_reads += 1
+                            frame_ocr_abstained = True
                             if (now - last_abstain_log_ts) >= 5.0:
                                 journal.log_balance_read(
                                     source="balance_ocr",
@@ -812,7 +1017,22 @@ class ContinuousSessionRunner:
                                 )
                                 last_abstain_log_ts = now
 
-                    # 3. Continuous 30 FPS target tracking on every fresh frame (never gated by shot cadence!).
+                    # Closed-loop bet-badge OCR verification (throttled every 0.5s when calibrated).
+                    if (
+                        self.boxes.bet_badge_roi is not None
+                        and self.weapon_switching_enabled
+                        and (now - last_bet_badge_ts) >= 0.5
+                    ):
+                        last_bet_badge_ts = now
+                        badge_local = self._to_local_roi(self.boxes.bet_badge_roi, win_origin)
+                        badge_read = ocr.read_frame(frame, badge_local, timestamp=now)
+                        if badge_read.is_valid and badge_read.value is not None and budget.allowed_bets:
+                            val = float(badge_read.value)
+                            nearest = min(budget.allowed_bets, key=lambda b: abs(b - val))
+                            if abs(nearest - val) <= 0.5:
+                                current_weapon_stake = nearest
+
+                    # 3. Continuous 30 FPS target tracking + rival-fire + feature HUD on every fresh frame.
                     if is_fresh_frame or cap_state.last_fresh_frame_id != last_detected_frame_id:
                         targets_local = detector.detect(frame, pf_roi_local, timestamp=now)
                         latest_targets_screen = [
@@ -832,12 +1052,54 @@ class ContinuousSessionRunner:
                                 timestamp=t.timestamp,
                                 track_age_frames=t.track_age_frames,
                                 ricochet_bounces=t.ricochet_bounces,
+                                species_id=t.species_id,
+                                hitbox_radius_px=t.hitbox_radius_px,
+                                missed_frames=t.missed_frames,
+                                external_damage_score=t.external_damage_score,
+                                is_feature_weapon=t.is_feature_weapon,
                             )
                             for t in targets_local
                         ]
+                        rival_detector.update(
+                            frame,
+                            latest_targets_screen,
+                            own_seat=self.boxes.seat_index,
+                            win_origin=win_origin,
+                            timestamp=now,
+                        )
+                        active_feature_state = feature_detector.detect(
+                            frame,
+                            seat_index=self.boxes.seat_index,
+                            timestamp=now,
+                        )
                         centroid_tracker.update(latest_targets_screen, now)
-                        universal_policy.prune_stale_targets(centroid_tracker.active_ids())
+                        active_ids = centroid_tracker.active_ids()
+                        universal_policy.prune_stale_targets(active_ids)
+                        locked_boss_ids.intersection_update(active_ids)
                         last_detected_frame_id = cap_state.last_fresh_frame_id
+
+                # 3b. SceneGuard failsafe: focus loss, prolonged OCR staleness, frozen disconnect, modal popups.
+                scene_check = scene_guard.evaluate(
+                    frame_bgr=frame,
+                    timestamp=now,
+                    window_focused=window_focused,
+                    auto_sync_balance=self.auto_sync_balance and (frame is not None),
+                    ocr_abstained=frame_ocr_abstained,
+                    ocr_valid_reads=ocr_valid_reads,
+                    last_valid_ocr_ts=last_valid_ocr_ts,
+                )
+                current_scene_state = scene_check.state.value
+                if scene_check.should_disarm:
+                    stop_reason = scene_check.state.value
+                    self.fsm.disarm(scene_check.reason)
+                    if input_executor is not None:
+                        input_executor.flush_pending()
+                    journal.log_event(
+                        "SCENE_GUARD_DISARM",
+                        {"state": scene_check.state.value, "reason": scene_check.reason},
+                        state=self.fsm.state.value,
+                    )
+                    break
 
                 # 4. Periodic 10-second cusum_history persistence.
                 if (now - last_cusum_log_ts) >= 10.0:
@@ -858,6 +1120,10 @@ class ContinuousSessionRunner:
                     last_cusum_log_ts = now
 
                 # 5. Active regime, adaptive controller, RL advisor, and budget risk check.
+                weapon_switch_on = self.weapon_switching_enabled
+                free_aoe_active = (
+                    active_feature_state.active and active_feature_state.is_free and weapon_switch_on
+                )
                 active_phase = (
                     cusum.phase if cusum.sample_count >= cusum.min_samples else preplay_report.phase
                 )
@@ -870,6 +1136,7 @@ class ContinuousSessionRunner:
                     archetype=table_archetype,
                     current_balance_entries=current_balance,
                     cusum_phase=active_phase,
+                    free_aoe_weapon_active=free_aoe_active,
                 )
                 progress = (
                     (current_balance - self.anchor_balance) / max(self.target_profit, 1e-6)
@@ -945,51 +1212,138 @@ class ContinuousSessionRunner:
                             loop_ms=round(ema_loop_ms, 2),
                             ocr_valid_reads=ocr_valid_reads,
                             ocr_abstained_reads=ocr_abstained_reads,
+                            weapon_switching_enabled=weapon_switch_on,
+                            scene_state=current_scene_state,
+                            active_feature=active_feature_state.weapon_type,
                         )
                     )
                     self._stop_event.wait(min(0.25, max(0.05, pace.rest_remaining_s)))
                     continue
 
-                # 7. Target selection + archetype policy + 1-bounce ballistics + gated shot emission.
+                # 7. Target selection + ETK/TTE + archetype policy + LOS/ricochet/AoE + gated shot emission.
                 status_msg = "Scanning playfield..."
-                if frame is not None and now >= next_shot_allowed_ts:
-                    ranked_targets = self._rank_targets(
-                        latest_targets_screen,
-                        float(turret_origin[0]),
-                        float(turret_origin[1]),
-                        min_ev_threshold=adj.min_ev_threshold,
-                        ev_distance_weight=ev_distance_weight,
-                    )
+                pf_bounds = (
+                    float(pf_roi_screen[0]),
+                    float(pf_roi_screen[1]),
+                    float(pf_roi_screen[2]),
+                    float(pf_roi_screen[3]),
+                )
+                if not scene_check.allow_fire:
+                    if self.fsm.state == SessionState.Firing:
+                        self.fsm.transition(SessionState.Armed, f"Scene paused: {scene_check.reason}")
+                    if input_executor is not None:
+                        input_executor.flush_pending()
+                    status_msg = f"Paused ({scene_check.state.value}: {scene_check.reason})"
+                elif (
+                    frame is not None
+                    and now >= next_shot_allowed_ts
+                    and not (self.async_input and input_executor is not None and input_executor.is_busy)
+                ):
                     chosen: TargetState | None = None
                     chosen_engage = None
-                    for candidate in ranked_targets:
-                        secs_alive = centroid_tracker.seconds_alive(candidate.target_id, now)
-                        engage = universal_policy.evaluate_target(
-                            EngageObservation(
-                                target_id=candidate.target_id,
-                                seconds_alive=secs_alive,
-                                current_balance_entries=current_balance,
-                                cusum_phase=active_phase,
-                                cusum_multiplier=adj.stake_multiplier,
-                                free_aoe_weapon_active=False,
-                                cluster_size=len(latest_targets_screen),
-                                is_boss_target=candidate.is_boss,
-                                table_name=self.profile.name,
-                            ),
-                            archetype=table_archetype,
+                    chosen_etk_s: float | None = None
+                    aim_x: float | None = None
+                    aim_y: float | None = None
+                    used_ricochet = False
+                    pre_clicks: list[tuple[float, float]] = []
+
+                    if free_aoe_active and latest_targets_screen:
+                        if active_feature_state.weapon_type in ("LASER", "DRILL"):
+                            aoe_sol = aoe_solver.best_beam_angle(
+                                float(turret_origin[0]),
+                                float(turret_origin[1]),
+                                latest_targets_screen,
+                                bounds=pf_bounds,
+                            )
+                        else:
+                            aoe_sol = aoe_solver.best_splash_point(
+                                latest_targets_screen,
+                                bounds=pf_bounds,
+                            )
+                        if aoe_sol is not None:
+                            chosen = max(latest_targets_screen, key=lambda t: t.ev_score)
+                            chosen_engage = universal_policy.evaluate_target(
+                                EngageObservation(
+                                    target_id=chosen.target_id,
+                                    seconds_alive=centroid_tracker.seconds_alive(chosen.target_id, now),
+                                    current_balance_entries=current_balance,
+                                    cusum_phase=active_phase,
+                                    cusum_multiplier=adj.stake_multiplier,
+                                    free_aoe_weapon_active=True,
+                                    cluster_size=aoe_sol.covered_count,
+                                    is_boss_target=chosen.is_boss,
+                                    table_name=self.profile.name,
+                                    weapon_switching_enabled=weapon_switch_on,
+                                ),
+                                archetype=table_archetype,
+                            )
+                            active_archetype_label = chosen_engage.effective_label
+                            aim_x, aim_y = aoe_sol.aim_x, aoe_sol.aim_y
+                            chosen_etk_s = 0.0
+                    else:
+                        ranked_targets = self._rank_targets(
+                            latest_targets_screen,
+                            float(turret_origin[0]),
+                            float(turret_origin[1]),
+                            min_ev_threshold=adj.min_ev_threshold,
+                            ev_distance_weight=ev_distance_weight,
                         )
-                        active_archetype_label = engage.effective_label
-                        if engage.allow_fire:
-                            chosen = candidate
-                            chosen_engage = engage
-                            break
+                        in_recovery = (
+                            current_balance < universal_policy.recovery_mode_threshold_entries
+                            or active_phase == "COLD"
+                        )
+                        effective_arch = (
+                            TableArchetype.SCHOOLING_FARM if in_recovery else table_archetype
+                        )
+                        arch_rule = universal_policy.get_rule(effective_arch)
+                        for candidate in ranked_targets:
+                            secs_alive = centroid_tracker.seconds_alive(candidate.target_id, now)
+                            etk_res = etk_evaluator.evaluate(
+                                candidate,
+                                pf_bounds,
+                                cadence_ms=adj.shot_interval_ms,
+                                bullets_already_fired=universal_policy.bullets_fired(
+                                    candidate.target_id
+                                ),
+                                max_bullets=arch_rule.max_bullets_per_target,
+                                free_aoe_active=False,
+                            )
+                            engage = universal_policy.evaluate_target(
+                                EngageObservation(
+                                    target_id=candidate.target_id,
+                                    seconds_alive=secs_alive,
+                                    current_balance_entries=current_balance,
+                                    cusum_phase=active_phase,
+                                    cusum_multiplier=adj.stake_multiplier,
+                                    free_aoe_weapon_active=False,
+                                    cluster_size=len(latest_targets_screen),
+                                    is_boss_target=candidate.is_boss,
+                                    table_name=self.profile.name,
+                                    weapon_switching_enabled=weapon_switch_on,
+                                    external_damage_score=candidate.external_damage_score,
+                                    time_to_exit_s=etk_res.time_to_exit_s,
+                                    estimated_ttk_s=etk_res.estimated_ttk_s,
+                                ),
+                                archetype=table_archetype,
+                            )
+                            active_archetype_label = engage.effective_label
+                            if engage.allow_fire:
+                                chosen = candidate
+                                chosen_engage = engage
+                                chosen_etk_s = etk_res.estimated_ttk_s
+                                break
 
                     if chosen is not None and chosen_engage is not None and not self.fsm.is_estop_latched:
+                        requested_bet = (
+                            chosen_engage.desired_bet_entries
+                            if weapon_switch_on
+                            else self.base_bet
+                        )
                         shot_budget = budget.evaluate(
                             current_balance,
                             cusum_multiplier=adj.stake_multiplier,
-                            desired_bet=chosen_engage.desired_bet_entries,
-                            allow_zero_cost=chosen_engage.free_aoe_active,
+                            desired_bet=requested_bet,
+                            allow_zero_cost=chosen_engage.free_aoe_active and weapon_switch_on,
                         )
                         last_stake = shot_budget.stake if shot_budget.allow_fire else 0.0
                         if not shot_budget.allow_fire:
@@ -1007,30 +1361,106 @@ class ContinuousSessionRunner:
                             )
                             break
 
-                        prefer_ricochet = self.config.max_ricochet_bounces >= 1 and (
-                            chosen.ricochet_bounces > 0 or adj.mode_label == "PRESSING"
-                        )
-                        aim = ballistics.solve_intercept(
-                            float(turret_origin[0]),
-                            float(turret_origin[1]),
-                            chosen,
-                            rtt_ms=rtt_estimator.estimate_ms,
-                            bounds=(
-                                float(pf_roi_screen[0]),
-                                float(pf_roi_screen[1]),
-                                float(pf_roi_screen[2]),
-                                float(pf_roi_screen[3]),
-                            ),
-                            prefer_ricochet=prefer_ricochet,
-                        )
+                        if weapon_switch_on and shot_budget.stake > 0.0:
+                            if self.async_input and input_executor is not None:
+                                current_weapon_stake, wpn_clicks = self._plan_turret_weapon_switch(
+                                    current_stake=current_weapon_stake,
+                                    target_stake=shot_budget.stake,
+                                    allowed_bets=budget.allowed_bets,
+                                    journal=journal,
+                                )
+                                pre_clicks.extend(wpn_clicks)
+                            else:
+                                current_weapon_stake = self._sync_turret_weapon(
+                                    current_stake=current_weapon_stake,
+                                    target_stake=shot_budget.stake,
+                                    allowed_bets=budget.allowed_bets,
+                                    journal=journal,
+                                )
+
+                        if aim_x is None or aim_y is None:
+                            prefer_ricochet = self.config.max_ricochet_bounces >= 1 and (
+                                chosen.ricochet_bounces > 0 or adj.mode_label == "PRESSING"
+                            )
+                            los_res = los_analyzer.resolve_aim(
+                                float(turret_origin[0]),
+                                float(turret_origin[1]),
+                                chosen,
+                                latest_targets_screen,
+                                solver=ballistics,
+                                rtt_ms=rtt_estimator.estimate_ms,
+                                bounds=pf_bounds,
+                                prefer_ricochet=prefer_ricochet,
+                            )
+                            aim_x = los_res.aim_point.x
+                            aim_y = los_res.aim_point.y
+                            used_ricochet = los_res.used_ricochet
+                            if (
+                                not los_res.clear_direct
+                                and not los_res.ricochet_clear
+                                and chosen.is_boss
+                                and self.boxes.lock_on_origin is not None
+                                and weapon_switch_on
+                                and chosen.target_id not in locked_boss_ids
+                            ):
+                                pre_clicks.append(
+                                    (
+                                        float(self.boxes.lock_on_origin[0]),
+                                        float(self.boxes.lock_on_origin[1]),
+                                    )
+                                )
+                                locked_boss_ids.add(chosen.target_id)
+
                         if self.fsm.state == SessionState.Armed:
                             self.fsm.transition(SessionState.Firing, "Target acquired")
 
                         if self.fsm.is_firing_allowed:
-                            fired = True if self.dry_run else self._click_fn(aim.x, aim.y)
+                            if self.async_input and input_executor is not None:
+                                fired = input_executor.submit(
+                                    FireCommand(
+                                        aim_x=float(aim_x),
+                                        aim_y=float(aim_y),
+                                        target_id=chosen.target_id,
+                                        created_ts=now,
+                                        hitbox_radius_px=chosen.hitbox_radius_px,
+                                        turret_origin=(
+                                            float(turret_origin[0]),
+                                            float(turret_origin[1]),
+                                        ),
+                                        bounds=pf_bounds,
+                                        expiry_s=0.35,
+                                        pre_clicks=tuple(pre_clicks),
+                                    )
+                                )
+                            elif self.dry_run:
+                                fired = True
+                            else:
+                                for px, py in pre_clicks:
+                                    if self.fsm.is_estop_latched or self._stop_event.is_set():
+                                        break
+                                    self._click_fn(px, py)
+                                    self._stop_event.wait(0.025)
+                                if self.smooth_cursor and cursor_controller is not None:
+                                    fired, aim_x, aim_y = cursor_controller.move_and_click(
+                                        float(aim_x),
+                                        float(aim_y),
+                                        target_id=chosen.target_id,
+                                        hitbox_radius_px=chosen.hitbox_radius_px,
+                                        turret_origin=(
+                                            float(turret_origin[0]),
+                                            float(turret_origin[1]),
+                                        ),
+                                        bounds=pf_bounds,
+                                        stop_event=self._stop_event,
+                                        click_fn=lambda x, y, _h: bool(self._click_fn(x, y)),
+                                    )
+                                else:
+                                    fired = bool(self._click_fn(float(aim_x), float(aim_y)))
+
                             if fired:
                                 shots_fired += 1
-                                universal_policy.record_bullet_fired(chosen.target_id)
+                                if not chosen_engage.free_aoe_active:
+                                    universal_policy.record_bullet_fired(chosen.target_id)
                                 if shot_budget.stake > 0.0:
                                     pending_ledger.record_dispatch(
                                         ts=now,
@@ -1041,17 +1471,22 @@ class ContinuousSessionRunner:
                                 next_shot_allowed_ts = now + (pace.jittered_interval_ms / 1000.0)
                                 journal.log_shot(
                                     target_id=chosen.target_id,
-                                    aim_x=aim.x,
-                                    aim_y=aim.y,
+                                    aim_x=float(aim_x),
+                                    aim_y=float(aim_y),
                                     stake=shot_budget.stake,
                                     balance_before=current_balance,
                                     rtt_ms=rtt_estimator.estimate_ms,
                                     cusum_phase=active_phase,
                                     mode_label=adj.mode_label,
+                                    species_label=chosen.species_id,
+                                    los_ricochet=used_ricochet,
+                                    etk_s=chosen_etk_s,
                                 )
+                                tag = "BANK" if used_ricochet else ("AOE" if free_aoe_active else "DIR")
                                 status_msg = (
                                     f"{'DRY-FIRE' if self.dry_run else 'FIRED'} "
-                                    f"[{active_archetype_label}] T#{chosen.target_id} -> ({aim.x:.0f}, {aim.y:.0f})"
+                                    f"[{active_archetype_label}/{tag}] T#{chosen.target_id} -> "
+                                    f"({float(aim_x):.0f}, {float(aim_y):.0f})"
                                 )
                 elif frame is None:
                     status_msg = "Awaiting capture frame..."
@@ -1087,6 +1522,9 @@ class ContinuousSessionRunner:
                         loop_ms=round(ema_loop_ms, 2),
                         ocr_valid_reads=ocr_valid_reads,
                         ocr_abstained_reads=ocr_abstained_reads,
+                        weapon_switching_enabled=weapon_switch_on,
+                        scene_state=current_scene_state,
+                        active_feature=active_feature_state.weapon_type,
                     )
                 )
                 remaining_sleep = max(0.002, TARGET_LOOP_PERIOD_S - iter_elapsed)
@@ -1103,6 +1541,8 @@ class ContinuousSessionRunner:
             except Exception:
                 pass
         finally:
+            if input_executor is not None:
+                input_executor.stop(timeout=1.0)
             if self._stop_reason_override is not None and stop_reason == "MANUAL_STOP":
                 stop_reason = self._stop_reason_override
             if self.fsm.state in (SessionState.Armed, SessionState.Firing):
@@ -1148,6 +1588,8 @@ class ContinuousSessionRunner:
             try:
                 perf_note = (
                     f"Archetype: {table_archetype.value} ({active_archetype_label}) | "
+                    f"Weapons: {'ON' if self.weapon_switching_enabled else 'OFF'} | "
+                    f"Scene: {current_scene_state} | "
                     f"Loop EMA: {ema_loop_ms:.2f} ms | "
                     f"OCR valid/abstained: {ocr_valid_reads}/{ocr_abstained_reads}"
                 )
@@ -1225,5 +1667,8 @@ class ContinuousSessionRunner:
                     loop_ms=round(ema_loop_ms, 2),
                     ocr_valid_reads=ocr_valid_reads,
                     ocr_abstained_reads=ocr_abstained_reads,
+                    weapon_switching_enabled=self.weapon_switching_enabled,
+                    scene_state=current_scene_state,
+                    active_feature=active_feature_state.weapon_type,
                 )
             )

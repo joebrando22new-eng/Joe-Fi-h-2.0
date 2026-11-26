@@ -35,6 +35,10 @@ GREEN_START = "#16a34a"
 GREEN_START_ACTIVE = "#22c55e"
 RED_STOP = "#dc2626"
 RED_STOP_ACTIVE = "#ef4444"
+TEAL_WEAPON_ON = "#0f766e"
+TEAL_WEAPON_ON_ACTIVE = "#14b8a6"
+SLATE_WEAPON_OFF = "#374151"
+SLATE_WEAPON_OFF_ACTIVE = "#4b5563"
 
 SEAT_LABELS: dict[int, str] = {
     1: "B-Left",
@@ -157,6 +161,55 @@ class RoiDragOverlay(tk.Toplevel):
             self._on_selected((x1, y1, x2, y2))
 
 
+class PointClickOverlay(tk.Toplevel):
+    """Fullscreen translucent single-click picker capturing a 1:1 physical screen coordinate."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        label: str,
+        on_selected: Callable[[tuple[int, int]], None],
+    ) -> None:
+        super().__init__(parent)
+        self._on_selected = on_selected
+
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.30)
+        except tk.TclError:
+            pass
+
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.geometry(f"{sw}x{sh}+0+0")
+        self.configure(bg="#0a1224")
+
+        self._canvas = tk.Canvas(
+            self,
+            bg="#0a1224",
+            highlightthickness=0,
+            cursor="crosshair",
+        )
+        self._canvas.pack(fill=tk.BOTH, expand=True)
+        self._canvas.create_text(
+            sw // 2,
+            36,
+            text=f"Click once on {label}  (Esc to cancel)",
+            fill="#facc15",
+            font=("TkDefaultFont", 14, "bold"),
+        )
+        self._canvas.bind("<ButtonPress-1>", self._on_click)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.focus_force()
+
+    def _on_click(self, event: tk.Event[tk.Canvas]) -> None:
+        px = int(event.x_root)
+        py = int(event.y_root)
+        self.destroy()
+        self._on_selected((px, py))
+
+
 class JoeFishApp:
     """Compact draggable dark floating control window wired to the JoeFish 2.0 runtime."""
 
@@ -192,6 +245,8 @@ class JoeFishApp:
         self.runner: ContinuousSessionRunner | None = None
         self._closed: bool = False
         self._maximized: bool = False
+        self._minimized_for_session: bool = False
+        self._was_running: bool = False
         self._normal_geometry: str = f"{self.WINDOW_WIDTH}x{self.WINDOW_HEIGHT}+80+80"
         self._drag_offset_x: int = 0
         self._drag_offset_y: int = 0
@@ -219,7 +274,11 @@ class JoeFishApp:
         self.rl_var = tk.BooleanVar(value=self.config.enable_rl_policy)
         self.dry_run_var = tk.BooleanVar(value=False)
         self.auto_tune_var = tk.BooleanVar(value=False)
+        self.minimize_on_start_var = tk.BooleanVar(value=True)
+        self.weapon_switching_var = tk.BooleanVar(value=True)
         self.enforce_guardrails_var = tk.BooleanVar(value=self.universal_policy.enforce_guardrails)
+        self.smooth_cursor_var = tk.BooleanVar(value=True)
+        self.async_input_var = tk.BooleanVar(value=True)
 
         init_profile = PLATFORM_PROFILES[default_platform][0]
         init_arch = self.universal_policy.classify_table(init_profile.name).short_label
@@ -234,6 +293,7 @@ class JoeFishApp:
             stake=self.config.base_bet,
             seat_index=self.boxes.seat_index,
             status_message="Ready. Hook a window or press START (F8).",
+            weapon_switching_enabled=self.weapon_switching_var.get(),
         )
 
         self._configure_ttk_theme()
@@ -455,8 +515,32 @@ class JoeFishApp:
         )
         self.seat_btn.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(0, 6))
 
+        left_bottom = tk.Frame(self.body, bg=BG_DARK)
+        left_bottom.grid(row=2, column=0, sticky="nsew", padx=(0, 8), pady=0)
+        left_bottom.grid_rowconfigure(0, weight=1)
+        left_bottom.grid_rowconfigure(1, weight=1)
+        left_bottom.grid_columnconfigure(0, weight=1)
+
+        self.weapon_switch_btn = tk.Button(
+            left_bottom,
+            text=self._weapon_button_text(),
+            command=self.on_weapon_switch_clicked,
+            bg=TEAL_WEAPON_ON if self.weapon_switching_var.get() else SLATE_WEAPON_OFF,
+            fg="#ffffff",
+            activebackground=TEAL_WEAPON_ON_ACTIVE
+            if self.weapon_switching_var.get()
+            else SLATE_WEAPON_OFF_ACTIVE,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=OUTER_BORDER_BLUE,
+            font=("Segoe UI", 8, "bold"),
+            width=12,
+        )
+        self.weapon_switch_btn.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
+
         self.settings_btn = tk.Button(
-            self.body,
+            left_bottom,
             text="SETTINGS",
             command=self.open_settings_modal,
             bg=BG_BTN,
@@ -468,9 +552,8 @@ class JoeFishApp:
             highlightbackground=OUTER_BORDER_BLUE,
             font=("Segoe UI", 9, "bold"),
             width=12,
-            height=3,
         )
-        self.settings_btn.grid(row=2, column=0, sticky="nsew", padx=(0, 8), pady=0)
+        self.settings_btn.grid(row=1, column=0, sticky="nsew", pady=0)
 
         # ---- MIDDLE COLUMN: 2 stacked dropdowns (Platform / Game-Room Profile) ----
         mid_top = tk.Frame(self.body, bg=BG_DARK)
@@ -597,6 +680,16 @@ class JoeFishApp:
         except tk.TclError:
             pass
 
+    def restore_window(self) -> None:
+        """Restore a minimized window back into borderless always-on-top floating mode."""
+        try:
+            self.root.deiconify()
+            self.root.overrideredirect(True)
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+        except tk.TclError:
+            pass
+
     def _on_window_map(self, _event: tk.Event[tk.Misc]) -> None:
         try:
             if self.root.state() == "normal":
@@ -617,7 +710,35 @@ class JoeFishApp:
             self.root.geometry(self._normal_geometry)
             self._maximized = False
 
-    # ---- Profile / Seat / Hook Actions ----
+    # ---- Profile / Seat / Weapon Switch / Hook Actions ----
+
+    def _weapon_button_text(self) -> str:
+        return "WEAPONS:\nON" if self.weapon_switching_var.get() else "WEAPONS:\nOFF"
+
+    def _refresh_weapon_button(self) -> None:
+        enabled = self.weapon_switching_var.get()
+        try:
+            self.weapon_switch_btn.configure(
+                text=self._weapon_button_text(),
+                bg=TEAL_WEAPON_ON if enabled else SLATE_WEAPON_OFF,
+                activebackground=TEAL_WEAPON_ON_ACTIVE if enabled else SLATE_WEAPON_OFF_ACTIVE,
+            )
+        except tk.TclError:
+            pass
+
+    def on_weapon_switch_clicked(self) -> bool:
+        """Toggle automatic weapon/bet-tier switching ON or OFF (works live mid-session)."""
+        new_state = not self.weapon_switching_var.get()
+        self.weapon_switching_var.set(new_state)
+        if self.runner is not None:
+            self.runner.set_weapon_switching(new_state)
+        self._refresh_weapon_button()
+        self._set_status_message(
+            "Weapon Switching: ON (auto bet tiers)"
+            if new_state
+            else "Weapon Switching: OFF (fixed cannon)"
+        )
+        return new_state
 
     def _seat_button_text(self) -> str:
         seat = self.boxes.seat_index
@@ -679,6 +800,10 @@ class JoeFishApp:
             jackpot_roi=major_jp_roi,
             turret_origin=turret,
             playfield_roi=safe_playfield_roi,
+            bet_up_origin=self.boxes.bet_up_origin,
+            bet_down_origin=self.boxes.bet_down_origin,
+            bet_badge_roi=self.boxes.bet_badge_roi,
+            lock_on_origin=self.boxes.lock_on_origin,
         )
         self.box_store.save(self.boxes)
         self._set_status_message(f"Hooked: {win.title} ({win.width}x{win.height})")
@@ -699,6 +824,10 @@ class JoeFishApp:
             jackpot_roi=major_jp_roi,
             turret_origin=turret,
             playfield_roi=safe_playfield_roi,
+            bet_up_origin=self.boxes.bet_up_origin,
+            bet_down_origin=self.boxes.bet_down_origin,
+            bet_badge_roi=self.boxes.bet_badge_roi,
+            lock_on_origin=self.boxes.lock_on_origin,
         )
         self.box_store.save(self.boxes)
         self.seat_btn.configure(text=self._seat_button_text())
@@ -712,7 +841,7 @@ class JoeFishApp:
     # ---- Settings Modal Popup ----
 
     def open_settings_modal(self) -> tk.Toplevel:
-        """Open modal settings dialog with drawdown, toggles, ROI pickers, and digit calibrator."""
+        """Open modal settings dialog with drawdown, toggles, ROI/point pickers, and digit calibrator."""
         if self._settings_dialog is not None and self._settings_dialog.winfo_exists():
             self._settings_dialog.lift()
             return self._settings_dialog
@@ -723,7 +852,7 @@ class JoeFishApp:
         dlg.attributes("-topmost", True)
         dlg.transient(self.root)
         dlg.grab_set()
-        dlg.geometry("450x485+120+100")
+        dlg.geometry("470x575+120+70")
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self._settings_dialog = dlg
 
@@ -771,6 +900,9 @@ class JoeFishApp:
             ("RL Policy Advisor", self.rl_var),
             ("Dry-Run (No Clicks)", self.dry_run_var),
             ("Auto-Tune Soft Params", self.auto_tune_var),
+            ("Minimize on Start", self.minimize_on_start_var),
+            ("Smooth Cursor Aim", self.smooth_cursor_var),
+            ("Async Input Pipeline", self.async_input_var),
         )
         for idx, (label, var) in enumerate(checkbox_specs):
             cb = tk.Checkbutton(
@@ -812,24 +944,25 @@ class JoeFishApp:
             pady=(5, 2),
         )
 
-        # Translucent ROI Pickers
+        # Translucent ROI & Turret Calibration Pickers
         roi_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
         roi_frame.pack(fill=tk.X, pady=(0, 10))
         tk.Label(
             roi_frame,
-            text="Screen ROI Drag Pickers (1:1 Physical Pixels)",
+            text="Screen ROI & Turret Pickers (1:1 Physical Pixels)",
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Segoe UI", 8, "bold"),
         ).pack(anchor="w", pady=(0, 6))
 
         roi_btns = tk.Frame(roi_frame, bg=BG_PANEL)
-        roi_btns.pack(fill=tk.X)
+        roi_btns.pack(fill=tk.X, pady=(0, 5))
         for col, (lbl, attr) in enumerate(
             (
                 ("Balance ROI", "balance_roi"),
                 ("Jackpot ROI", "jackpot_roi"),
                 ("Playfield ROI", "playfield_roi"),
+                ("Bet Badge ROI", "bet_badge_roi"),
             )
         ):
             tk.Button(
@@ -845,8 +978,33 @@ class JoeFishApp:
                 highlightbackground=OUTER_BORDER_BLUE,
                 font=("Segoe UI", 8, "bold"),
                 pady=5,
-            ).grid(row=0, column=col, sticky="ew", padx=3)
+            ).grid(row=0, column=col, sticky="ew", padx=2)
             roi_btns.grid_columnconfigure(col, weight=1)
+
+        point_btns = tk.Frame(roi_frame, bg=BG_PANEL)
+        point_btns.pack(fill=tk.X)
+        for col, (lbl, attr) in enumerate(
+            (
+                ("Bet + Pos", "bet_up_origin"),
+                ("Bet - Pos", "bet_down_origin"),
+                ("Lock-On Pos", "lock_on_origin"),
+            )
+        ):
+            tk.Button(
+                point_btns,
+                text=lbl,
+                command=lambda a=attr, name=lbl: self._launch_point_picker(dlg, name, a),
+                bg=BG_BTN,
+                fg=FG_PRIMARY,
+                activebackground=BG_BTN_HOVER,
+                activeforeground="#ffffff",
+                relief=tk.FLAT,
+                highlightthickness=1,
+                highlightbackground=OUTER_BORDER_BLUE,
+                font=("Segoe UI", 8, "bold"),
+                pady=5,
+            ).grid(row=0, column=col, sticky="ew", padx=3)
+            point_btns.grid_columnconfigure(col, weight=1)
 
         # 1-Click Calibrate Digits
         cal_frame = tk.Frame(body, bg=BG_PANEL, padx=10, pady=8)
@@ -939,6 +1097,16 @@ class JoeFishApp:
 
         RoiDragOverlay(parent, label, _on_picked)
 
+    def _launch_point_picker(self, parent: tk.Toplevel, label: str, attr_name: str) -> None:
+        def _on_picked(pt: tuple[int, int]) -> None:
+            data = self.boxes.to_dict()
+            data[attr_name] = list(pt)
+            self.boxes = SavedBoxes.from_dict(data)
+            self.box_store.save(self.boxes)
+            self._set_status_message(f"Saved {label}: {pt}")
+
+        PointClickOverlay(parent, label, _on_picked)
+
     def calibrate_digits_once(self, truth_digits: str) -> str:
         """Capture current Entries ROI and add confirmed digit templates atomically."""
         win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
@@ -985,6 +1153,7 @@ class JoeFishApp:
         max_dd = min(100.0, max(1.0, self._parse_float(self.max_drawdown_var.get(), 100.0)))
         profile = self.get_selected_profile()
         win_rect = self.hooked_window.rect if self.hooked_window is not None else (0, 0, 1360, 767)
+        hooked_hwnd = self.hooked_window.hwnd if self.hooked_window is not None else None
 
         self.runner = ContinuousSessionRunner(
             anchor_balance=anchor,
@@ -994,6 +1163,7 @@ class JoeFishApp:
             profile=profile,
             boxes=self.boxes,
             window_rect=win_rect,
+            hooked_hwnd=hooked_hwnd,
             fsm=self.fsm,
             dry_run=self.dry_run_var.get(),
             auto_tune=self.auto_tune_var.get(),
@@ -1004,9 +1174,16 @@ class JoeFishApp:
             neural_classifier_enabled=self.neural_var.get(),
             enable_rl_policy=self.rl_var.get(),
             enforce_guardrails=self.enforce_guardrails_var.get(),
+            weapon_switching_enabled=self.weapon_switching_var.get(),
+            smooth_cursor=self.smooth_cursor_var.get(),
+            async_input=self.async_input_var.get(),
             on_status=self._on_runner_status,
         )
+        self._was_running = True
         self.runner.start()
+        if self.minimize_on_start_var.get():
+            self._minimized_for_session = True
+            self.minimize_window()
 
     def on_stop_clicked(self, *, is_estop: bool = True) -> None:
         """Stop or emergency-stop the running session immediately."""
@@ -1018,6 +1195,10 @@ class JoeFishApp:
 
         if self.runner is not None:
             self.runner.stop(reason=reason, join_timeout=1.5)
+        self._was_running = False
+        if self._minimized_for_session:
+            self._minimized_for_session = False
+            self.restore_window()
         self._set_status_message("EMERGENCY STOP LATCHED" if is_estop else "Disarmed cleanly.")
 
     def _on_runner_status(self, snapshot: LiveStatusSnapshot) -> None:
@@ -1057,6 +1238,9 @@ class JoeFishApp:
             loop_ms=snap.loop_ms,
             ocr_valid_reads=snap.ocr_valid_reads,
             ocr_abstained_reads=snap.ocr_abstained_reads,
+            weapon_switching_enabled=self.weapon_switching_var.get(),
+            scene_state=snap.scene_state,
+            active_feature=snap.active_feature,
         )
         self._refresh_info_panel()
 
@@ -1068,12 +1252,13 @@ class JoeFishApp:
             if s.jackpot_last is not None and s.jackpot_peak is not None
             else "--"
         )
+        wpn = "ON" if s.weapon_switching_enabled else "OFF"
         lines = [
             f"STATE: {s.state:<10} | MODE: {s.mode:<9} | ARCH: {s.archetype_label:<8} | BREAK: {brk}",
             f"BACKEND: {s.backend:<4} | RTT: {s.rtt_ms:5.1f}ms | LOOP: {s.loop_ms:4.1f}ms | PARAM GEN: Gen {s.param_generation}",
             f"BAL/GOAL: {s.current_balance:7.1f} / {s.goal_balance:7.1f}  | STAKE/CAD: {s.stake:5.2f} / {s.cadence_ms:4.0f}ms",
-            f"Q-SUM: {s.preplay_phase} -> {s.live_qsum_phase} (x{s.cusum_multiplier:.2f}) | JACKPOT: {jp}",
-            f"SEAT: #{s.seat_index} ({SEAT_LABELS.get(s.seat_index, '')}) | SHOTS: {s.shots_fired:<5} | RECOVERIES: {s.capture_recoveries}",
+            f"Q-SUM: {s.preplay_phase} -> {s.live_qsum_phase} (x{s.cusum_multiplier:.2f}) | JACKPOT: {jp} | AOE: {s.active_feature}",
+            f"SEAT: #{s.seat_index} ({SEAT_LABELS.get(s.seat_index, '')}) | WEAPONS: {wpn:<3} | SHOTS: {s.shots_fired:<4} | RECOVERIES: {s.capture_recoveries} | SCENE: {s.scene_state}",
             f"MSG: {s.status_message[:64]}",
         ]
         try:
@@ -1086,6 +1271,11 @@ class JoeFishApp:
             return
         if self.runner is not None:
             self._latest_snapshot = self.runner.get_snapshot()
+            if self._was_running and not self.runner.is_running:
+                self._was_running = False
+                if self._minimized_for_session:
+                    self._minimized_for_session = False
+                    self.restore_window()
         self._refresh_info_panel()
         self.root.after(150, self._schedule_ui_tick)
 

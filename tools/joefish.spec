@@ -14,6 +14,7 @@ a = Analysis(
     datas=[
         ("../config/joefish_v2.json", "config"),
         ("../config/universal_fish_tables.json", "config"),
+        ("../config/entity_catalog.json", "config"),
     ],
     hiddenimports=[
         "mss",
@@ -24,6 +25,14 @@ a = Analysis(
         "config.profiles",
         "capture.window_hook",
         "policy.archetypes",
+        "policy.vulture",
+        "vision.entity_detector",
+        "vision.feature_hud",
+        "predict.targeting_math",
+        "predict.aoe_solver",
+        "input.trajectory",
+        "safety.scene_guard",
+        "harness.pipeline",
     ],
     hookspath=[],
     hooksconfig={},

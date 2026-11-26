@@ -54,7 +54,11 @@ class TelemetryJournal:
                     return_ratio REAL,
                     rtt_ms REAL,
                     cusum_phase TEXT,
-                    mode_label TEXT
+                    mode_label TEXT,
+                    species_label TEXT,
+                    los_ricochet INTEGER DEFAULT 0,
+                    etk_s REAL,
+                    hit_confirmed INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_shots_ts ON shots (ts_utc DESC);
 
@@ -72,6 +76,19 @@ class TelemetryJournal:
                 CREATE INDEX IF NOT EXISTS idx_balance_reads_ts ON balance_reads (ts_utc DESC);
                 """
             )
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(shots);").fetchall()
+            }
+            migrations = (
+                ("species_label", "TEXT"),
+                ("los_ricochet", "INTEGER DEFAULT 0"),
+                ("etk_s", "REAL"),
+                ("hit_confirmed", "INTEGER"),
+            )
+            for col_name, col_type in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE shots ADD COLUMN {col_name} {col_type};")
             conn.commit()
 
     def _require_conn(self) -> sqlite3.Connection:
@@ -120,10 +137,15 @@ class TelemetryJournal:
         rtt_ms: float | None = None,
         cusum_phase: str | None = None,
         mode_label: str | None = None,
+        species_label: str | None = None,
+        los_ricochet: bool = False,
+        etk_s: float | None = None,
+        hit_confirmed: bool | None = None,
         ts_utc: float | None = None,
     ) -> int:
         """Record a fired shot and observed outcome telemetry."""
         ts = time.time() if ts_utc is None else float(ts_utc)
+        hit_val = None if hit_confirmed is None else (1 if hit_confirmed else 0)
         with self._lock:
             conn = self._require_conn()
             cur = conn.execute(
@@ -131,8 +153,9 @@ class TelemetryJournal:
                 INSERT INTO shots (
                     ts_utc, target_id, aim_x, aim_y, stake,
                     balance_before, balance_after, return_ratio,
-                    rtt_ms, cusum_phase, mode_label
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    rtt_ms, cusum_phase, mode_label,
+                    species_label, los_ricochet, etk_s, hit_confirmed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     ts,
@@ -146,6 +169,10 @@ class TelemetryJournal:
                     rtt_ms,
                     cusum_phase,
                     mode_label,
+                    species_label,
+                    1 if los_ricochet else 0,
+                    etk_s,
+                    hit_val,
                 ),
             )
             conn.commit()

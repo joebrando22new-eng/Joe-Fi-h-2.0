@@ -53,13 +53,17 @@ def _validate_point(name: str, value: Any) -> Point | None:
 
 @dataclass
 class SavedBoxes:
-    """Persisted screen-space ROI boxes and turret origin for a calibrated table."""
+    """Persisted screen-space ROI boxes and turret coordinates for a calibrated table."""
 
     seat_index: int = 1
     balance_roi: Rect | None = None
     jackpot_roi: Rect | None = None
     turret_origin: Point | None = None
     playfield_roi: Rect | None = None
+    bet_up_origin: Point | None = None
+    bet_down_origin: Point | None = None
+    bet_badge_roi: Rect | None = None
+    lock_on_origin: Point | None = None
 
     def __post_init__(self) -> None:
         self.seat_index = _validate_seat_index(self.seat_index)
@@ -67,16 +71,29 @@ class SavedBoxes:
         self.jackpot_roi = _validate_rect("jackpot_roi", self.jackpot_roi)
         self.turret_origin = _validate_point("turret_origin", self.turret_origin)
         self.playfield_roi = _validate_rect("playfield_roi", self.playfield_roi)
+        self.bet_up_origin = _validate_point("bet_up_origin", self.bet_up_origin)
+        self.bet_down_origin = _validate_point("bet_down_origin", self.bet_down_origin)
+        self.bet_badge_roi = _validate_rect("bet_badge_roi", self.bet_badge_roi)
+        self.lock_on_origin = _validate_point("lock_on_origin", self.lock_on_origin)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize boxes into a JSON-compatible dictionary."""
-        return {
+        data: dict[str, Any] = {
             "seat_index": self.seat_index,
             "balance_roi": list(self.balance_roi) if self.balance_roi is not None else None,
             "jackpot_roi": list(self.jackpot_roi) if self.jackpot_roi is not None else None,
             "turret_origin": list(self.turret_origin) if self.turret_origin is not None else None,
             "playfield_roi": list(self.playfield_roi) if self.playfield_roi is not None else None,
         }
+        if self.bet_up_origin is not None:
+            data["bet_up_origin"] = list(self.bet_up_origin)
+        if self.bet_down_origin is not None:
+            data["bet_down_origin"] = list(self.bet_down_origin)
+        if self.bet_badge_roi is not None:
+            data["bet_badge_roi"] = list(self.bet_badge_roi)
+        if self.lock_on_origin is not None:
+            data["lock_on_origin"] = list(self.lock_on_origin)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SavedBoxes:
@@ -89,6 +106,10 @@ class SavedBoxes:
             jackpot_roi=data.get("jackpot_roi"),
             turret_origin=data.get("turret_origin"),
             playfield_roi=data.get("playfield_roi"),
+            bet_up_origin=data.get("bet_up_origin"),
+            bet_down_origin=data.get("bet_down_origin"),
+            bet_badge_roi=data.get("bet_badge_roi"),
+            lock_on_origin=data.get("lock_on_origin"),
         )
 
 

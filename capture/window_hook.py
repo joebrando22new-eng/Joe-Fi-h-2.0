@@ -226,6 +226,32 @@ class WindowHooker:
         return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
     @staticmethod
+    def is_foreground_and_rect(hwnd: int | None) -> tuple[bool, Rect | None]:
+        """Return ``(is_foreground, current_rect)`` for a Win32 HWND (always True on non-Windows)."""
+        if hwnd is None:
+            return True, None
+        if sys.platform != "win32":
+            return True, None
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.IsWindow.argtypes = [wintypes.HWND]
+            user32.IsWindow.restype = wintypes.BOOL
+
+            h = int(hwnd)
+            if not user32.IsWindow(h) or user32.IsIconic(h):
+                return False, None
+            fg = int(user32.GetForegroundWindow() or 0)
+            rect = WindowHooker.get_window_rect(h)
+            return (fg == h and rect is not None), rect
+        except (AttributeError, OSError, ValueError):
+            return False, None
+
+    @staticmethod
     def seat_geometry(
         window_rect: Rect,
         seat_index: int,

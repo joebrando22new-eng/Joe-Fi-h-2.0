@@ -426,3 +426,175 @@ def test_continuous_runner_archetype_bullet_cap_and_gui_wiring(tmp_path: Path) -
         dlg.destroy()
     finally:
         app.close()
+
+
+def test_weapon_switching_toggle_policy_and_turret_clicks(tmp_path: Path) -> None:
+    from telemetry.journal import TelemetryJournal
+    from vision.box_store import SavedBoxes
+
+    policy = UniversalTablePolicy(config_path=UNIVERSAL_CFG)
+
+    # With weapon_switching_enabled=False, a softened boss stays locked to 5.0 base cannon
+    fixed = policy.evaluate_target(
+        EngageObservation(
+            target_id=77,
+            seconds_alive=10.0,
+            current_balance_entries=7000.0,
+            cusum_phase="HOT",
+            cusum_multiplier=1.4,
+            free_aoe_weapon_active=True,
+            table_name="Dragon Fury: Golden Toad",
+            weapon_switching_enabled=False,
+        )
+    )
+    assert fixed.allow_fire is True
+    assert fixed.desired_bet_entries == 5.0
+    assert fixed.vulture_active is False
+    assert fixed.free_aoe_active is False
+    assert fixed.reason == "FIXED_WEAPON_ENGAGE"
+
+    # Calibrated bet_up/bet_down stepping clicks emit only when weapon switching is ON
+    clicks: list[tuple[float, float]] = []
+    boxes = SavedBoxes(
+        seat_index=1,
+        bet_up_origin=(410, 710),
+        bet_down_origin=(270, 710),
+    )
+    runner = ContinuousSessionRunner(
+        anchor_balance=2000.0,
+        goal_balance=4000.0,
+        config_path=REPO_ROOT / "config" / "joefish_v2.json",
+        universal_tables_path=UNIVERSAL_CFG,
+        boxes=boxes,
+        root=REPO_ROOT,
+        learned_params_path=tmp_path / "learned.json",
+        templates_path=tmp_path / "templates.json",
+        boxes_path=tmp_path / "boxes.json",
+        journal_path=tmp_path / "session.db",
+        history_db_path=tmp_path / "history.db",
+        debrief_path=tmp_path / "debrief.md",
+        click_fn=lambda x, y: (clicks.append((x, y)) or True),
+        weapon_switching_enabled=True,
+    )
+    journal = TelemetryJournal(tmp_path / "weapon_test.db")
+    try:
+        # 5 -> 15 is +2 discrete steps on DEFAULT_ALLOWED_BETS (5, 10, 15, ...)
+        new_stake = runner._sync_turret_weapon(
+            current_stake=5.0,
+            target_stake=15.0,
+            allowed_bets=DEFAULT_ALLOWED_BETS,
+            journal=journal,
+        )
+        assert new_stake == 15.0
+        assert clicks == [(410.0, 710.0), (410.0, 710.0)]
+
+        # Turning weapon switching OFF blocks any further turret stepping clicks
+        clicks.clear()
+        runner.set_weapon_switching(False)
+        assert runner.weapon_switching_enabled is False
+        unchanged = runner._sync_turret_weapon(
+            current_stake=15.0,
+            target_stake=5.0,
+            allowed_bets=DEFAULT_ALLOWED_BETS,
+            journal=journal,
+        )
+        assert unchanged == 15.0
+        assert clicks == []
+
+        # Turning back ON steps 15 -> 5 (-2 clicks on bet_down_origin)
+        runner.set_weapon_switching(True)
+        stepped_down = runner._sync_turret_weapon(
+            current_stake=15.0,
+            target_stake=5.0,
+            allowed_bets=DEFAULT_ALLOWED_BETS,
+            journal=journal,
+        )
+        assert stepped_down == 5.0
+        assert clicks == [(270.0, 710.0), (270.0, 710.0)]
+    finally:
+        journal.close()
+
+
+def test_gui_minimize_on_start_and_weapon_switch_button(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = JoeFishApp(
+        config_path=REPO_ROOT / "config" / "joefish_v2.json",
+        universal_tables_path=UNIVERSAL_CFG,
+        boxes_path=tmp_path / "gui_boxes.json",
+        templates_path=tmp_path / "gui_templates.json",
+    )
+    try:
+        app.root.update_idletasks()
+        assert app.minimize_on_start_var.get() is True
+        assert app.weapon_switching_var.get() is True
+        assert app.weapon_switch_btn.cget("text") == "WEAPONS:\nON"
+        assert "WEAPONS: ON" in app.info_text.cget("text")
+
+        # Toggle weapon switching OFF -> ON via button callback
+        assert app.on_weapon_switch_clicked() is False
+        assert app.weapon_switching_var.get() is False
+        assert app.weapon_switch_btn.cget("text") == "WEAPONS:\nOFF"
+        assert "WEAPONS: OFF" in app.info_text.cget("text")
+
+        assert app.on_weapon_switch_clicked() is True
+        assert app.weapon_switch_btn.cget("text") == "WEAPONS:\nON"
+        assert "WEAPONS: ON" in app.info_text.cget("text")
+
+        # Spy on minimize_window / restore_window and mock ContinuousSessionRunner for fast offline test
+        calls: list[str] = []
+        monkeypatch.setattr(app, "minimize_window", lambda: calls.append("minimize"))
+        monkeypatch.setattr(app, "restore_window", lambda: calls.append("restore"))
+
+        created_runners: list[object] = []
+
+        class _StubRunner:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.running = False
+                self.weapon_enabled = bool(kwargs.get("weapon_switching_enabled", True))
+                created_runners.append(self)
+
+            @property
+            def is_running(self) -> bool:
+                return self.running
+
+            def start(self) -> None:
+                self.running = True
+
+            def stop(self, reason: str = "MANUAL_STOP", join_timeout: float = 3.0) -> None:
+                self.running = False
+
+            def set_weapon_switching(self, enabled: bool) -> None:
+                self.weapon_enabled = bool(enabled)
+
+            def get_snapshot(self):
+                return app._latest_snapshot
+
+        monkeypatch.setattr("harness.app_gui.ContinuousSessionRunner", _StubRunner)
+
+        # START minimizes automatically when minimize_on_start_var is True
+        app.on_start_clicked()
+        assert calls == ["minimize"]
+        assert len(created_runners) == 1
+        stub = created_runners[0]
+        assert stub.weapon_enabled is True  # type: ignore[attr-defined]
+
+        # Live toggle while running updates active runner immediately
+        app.on_weapon_switch_clicked()
+        assert stub.weapon_enabled is False  # type: ignore[attr-defined]
+
+        # STOP restores window automatically
+        app.on_stop_clicked(is_estop=True)
+        assert calls == ["minimize", "restore"]
+
+        # Disabling minimize_on_start_var keeps window visible on START
+        calls.clear()
+        app.minimize_on_start_var.set(False)
+        app.on_start_clicked()
+        assert calls == []
+        app.on_stop_clicked(is_estop=False)
+        assert calls == []
+    finally:
+        app.close()
+
