@@ -10,6 +10,20 @@ class Ledger:
         self.attempt, self.path = attempt, path
         self.wagered = self.returned = self.n = self.r_sum = self.r_sq = 0.0
         self.by_class, self.pending = {}, {}
+        self.refusals = []
+
+    def refuse(self, stage, reason, now=None):
+        msg = str(reason or "").strip()
+        if not msg:
+            raise ValueError("refusal reason must be non-empty")
+        self.refusals.append(
+            {
+                "stage": str(stage),
+                "reason": msg,
+                "ts": time.time() if now is None else float(now),
+            }
+        )
+        return self.refusals[-1]
 
     def shot(self, track, wager, x):
         track.shots += 1
@@ -85,6 +99,7 @@ class Ledger:
             "r_sq": round(self.r_sq, 4),
             "modeled": self.modeled,
             "z": round(self.z(), 2),
+            "refusals": len(self.refusals),
             "provenance": "measured",
         }
 

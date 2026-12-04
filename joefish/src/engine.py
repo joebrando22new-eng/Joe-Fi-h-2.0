@@ -395,23 +395,29 @@ class Engine:
 
                 pick = aim.choose(tracks, params, now)
                 if pick:
-                    if not self.dry:
-                        await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                        await ctl.fire_on()
-                    ledger.shot(
-                        pick[2],
-                        budget.wager(),
-                        features(
+                    ok, reason = self.duty.allow(now, pick[3])
+                    if not ok:
+                        ledger.refuse("duty", reason, now)
+                        await ctl.fire_off()
+                    else:
+                        if not self.dry:
+                            await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                            await ctl.fire_on()
+                        self.duty.fired(now)
+                        ledger.shot(
                             pick[2],
-                            W,
-                            H,
-                            cannon,
-                            self.observer.contested(pick[2].id),
                             budget.wager(),
-                            self.model.rate(pick[2].cls),
-                            now,
-                        ),
-                    )
+                            features(
+                                pick[2],
+                                W,
+                                H,
+                                cannon,
+                                self.observer.contested(pick[2].id),
+                                budget.wager(),
+                                self.model.rate(pick[2].cls),
+                                now,
+                            ),
+                        )
                 if pick and aim.should_abandon(now):
                     aim.current = None
                 if not pick or self.dry:
