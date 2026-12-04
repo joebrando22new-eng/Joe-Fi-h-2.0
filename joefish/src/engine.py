@@ -17,6 +17,7 @@ from coach import Coach
 from controls import Controls
 import costcal
 from detect import Detector
+from duty import Duty
 from fields import HudReader
 from habits import HabitBook
 from learn import Model, features
@@ -68,6 +69,7 @@ class Engine:
         self._ctl = None
         self._hud = None
         self._budget = None
+        self.duty = None
         self._calibrating = False
         self._pub = 0.0
 
@@ -209,6 +211,11 @@ class Engine:
         )
         hud = self._hud = HudReader(
             prof, values, ladder=budget.ladder_values(), foreign=prof.get("hud_foreign")
+        )
+        self.duty = Duty(
+            float(prof.get("ev_floor", cfg["ev_floor"])),
+            float(cfg["min_gap_ms"]),
+            int(cfg["max_per_sec"]),
         )
         coach = Coach(cfg, values, path=str(self.base_dir / "notes.jsonl"))
         params = {
@@ -375,7 +382,7 @@ class Engine:
                         )
 
                 pick = aim.choose(tracks, params, now)
-                if pick and not aim.hold(pick[3]):
+                if pick:
                     if not self.dry:
                         await ctl.aim(pick[0], pick[1], params.get("still_px"))
                         await ctl.fire_on()

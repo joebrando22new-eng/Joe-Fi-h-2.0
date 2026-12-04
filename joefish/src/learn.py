@@ -41,14 +41,12 @@ class Model:
     def __init__(self, path):
         self.path = path
         self.w = np.zeros(FEATS, np.float32)
-        self.beta, self.hits, self.n, self.hold_q = {}, 0, 0, 0.0
+        self.beta, self.hits, self.n = {}, 0, 0
         if os.path.exists(path + ".npz"):
             d = np.load(path + ".npz", allow_pickle=True)
             self.w = d["w"].astype(np.float32)
             self.hits, self.n = int(d["hits"]), int(d["n"])
             self.beta = json.loads(str(d["beta"]))
-            if "hold_q" in d:
-                self.hold_q = float(d["hold_q"])
 
     def rate(self, c):
         a, b = self.beta.get(c, [1.0, 1.0])
@@ -71,8 +69,6 @@ class Model:
         self.beta[c] = [a + reward, b + (1 - reward)]
         self.n += 1
         self.hits += int(reward)
-        if reward and wager > 0:
-            self.hold_q = 0.98 * self.hold_q + 0.02 * (x[1] + 0.5 * x[3])
 
     def save(self):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
@@ -81,7 +77,6 @@ class Model:
             w=self.w,
             hits=self.hits,
             n=self.n,
-            hold_q=self.hold_q,
             beta=json.dumps(self.beta),
         )
 

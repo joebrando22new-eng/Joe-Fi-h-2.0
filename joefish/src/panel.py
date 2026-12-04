@@ -290,13 +290,12 @@ def notes():
 @app.get("/api/learn")
 def learn_state():
     if not eng.model:
-        return {"read": [], "n": 0, "hits": 0, "others": 0, "hold_q": 0}
+        return {"read": [], "n": 0, "hits": 0, "others": 0}
     return {
         "read": eng.model.read(),
         "n": eng.model.n,
         "hits": eng.model.hits,
         "others": eng.observer.others() if eng.observer else 0,
-        "hold_q": round(eng.model.hold_q, 3),
     }
 
 

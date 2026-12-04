@@ -77,6 +77,3 @@ class Aimer:
 
     def should_abandon(self, now):
         return self.current is not None and now - self.since > self.book.get("commit_s") * 1.6
-
-    def hold(self, best):
-        return best < self.model.hold_q * 0.5
