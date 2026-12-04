@@ -114,6 +114,64 @@ class Engine:
         ts = time.time() if now is None else float(now)
         return self.ceiling.can_redeem(float(amount), ts)
 
+    def evaluate_fire_gates(
+        self, tracks, params, now, cfg, prof, budget, aim, ledger, start_bal, wall_now=None
+    ):
+        seats = self.observer.others() + 1
+        min_seats = int(prof.get("min_seats", 1))
+        if seats < min_seats:
+            reason = f"seats {seats}/{min_seats}"
+            ledger.refuse("occupancy", reason, now)
+            return False, "occupancy", reason, None
+
+        pick, band_reason = aim.select(tracks, params, now)
+        if pick is None:
+            if band_reason.startswith("outside band"):
+                ledger.refuse("band", band_reason, now)
+                return False, "band", band_reason, None
+            return False, "aim", band_reason, None
+
+        ex_ok, ex_reason = self.exam.can_fire(now, cfg["freshness_ms"])
+        if not ex_ok:
+            ledger.refuse("exam", ex_reason, now)
+            return False, "exam", ex_reason, None
+
+        bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
+        arm_ok, arm_reason = budget.can_arm(bal_chk)
+        if not arm_ok:
+            self.exam.hard_refusal(arm_reason)
+            ledger.refuse("budget", arm_reason, now)
+            return False, "budget", arm_reason, None
+
+        ts_wall = time.time() if wall_now is None else float(wall_now)
+        ceil_ok, ceil_reason = (
+            self.ceiling.can_redeem(max(0.0, float(bal_chk) - float(start_bal)), ts_wall)
+            if self.ceiling is not None
+            else (True, "ok")
+        )
+        if not ceil_ok:
+            self.exam.hard_refusal(ceil_reason)
+            ledger.refuse("ceiling", ceil_reason, now)
+            return False, "ceiling", ceil_reason, None
+
+        lt_ms = self.contention.lifetime_ms(pick[2], now)
+        budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
+        if lt_ms > budget_ms:
+            c_reason = (
+                "uncontested"
+                if math.isinf(lt_ms)
+                else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
+            )
+            ledger.refuse("contention", c_reason, now)
+            return False, "contention", c_reason, None
+
+        d_ok, d_reason = self.duty.allow(now, pick[3])
+        if not d_ok:
+            ledger.refuse("duty", d_reason, now)
+            return False, "duty", d_reason, None
+
+        return True, "ok", "ok", {"pick": pick, "lt_ms": lt_ms}
+
     def _load_selected_profile(self, slug):
         if not slug or not str(slug).strip():
             raise ValueError("profile slug required")
@@ -536,91 +594,51 @@ class Engine:
                             await asyncio.sleep(0.12)
                             await ctl.fire_off()
 
-                seats = self.observer.others() + 1
-                min_seats = int(prof.get("min_seats", 1))
-                if seats < min_seats:
-                    occ_reason = f"seats {seats}/{min_seats}"
-                    ledger.refuse("occupancy", occ_reason, now)
-                    if occ_reason != last_occ_msg or now - last_occ_log >= 1.0:
-                        self.log(f"occupancy {occ_reason}")
-                        last_occ_msg = occ_reason
+                gate_ok, gate_stage, gate_reason, gate_info = self.evaluate_fire_gates(
+                    tracks, params, now, cfg, prof, budget, aim, ledger, start_bal
+                )
+                pick = gate_info["pick"] if gate_info else None
+                if not gate_ok:
+                    if gate_stage == "occupancy" and (
+                        gate_reason != last_occ_msg or now - last_occ_log >= 1.0
+                    ):
+                        self.log(f"occupancy {gate_reason}")
+                        last_occ_msg = gate_reason
                         last_occ_log = now
                     await ctl.fire_off()
-                    pick = None
                 else:
-                    pick, band_reason = aim.select(tracks, params, now)
-                    if not pick and band_reason.startswith("outside band"):
-                        ledger.refuse("band", band_reason, now)
-                if pick:
-                    ex_ok, ex_reason = self.exam.can_fire(now, cfg["freshness_ms"])
-                    if not ex_ok:
-                        ledger.refuse("exam", ex_reason, now)
-                        await ctl.fire_off()
-                    else:
-                        bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
-                        arm_ok, arm_reason = budget.can_arm(bal_chk)
-                        if not arm_ok:
-                            self.exam.hard_refusal(arm_reason)
-                            ledger.refuse("budget", arm_reason, now)
-                            await ctl.fire_off()
-                        else:
-                            ceil_ok, ceil_reason = (
-                                self.ceiling.can_redeem(max(0.0, float(bal_chk) - float(start_bal)), time.time())
-                                if self.ceiling is not None
-                                else (True, "ok")
-                            )
-                            if not ceil_ok:
-                                self.exam.hard_refusal(ceil_reason)
-                                ledger.refuse("ceiling", ceil_reason, now)
-                                await ctl.fire_off()
-                            else:
-                                lt_ms = self.contention.lifetime_ms(pick[2], now)
-                                budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
-                                if lt_ms > budget_ms:
-                                    c_reason = (
-                                        "uncontested"
-                                        if math.isinf(lt_ms)
-                                        else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
-                                    )
-                                    ledger.refuse("contention", c_reason, now)
-                                    await ctl.fire_off()
-                                else:
-                                    ok, reason = self.duty.allow(now, pick[3])
-                                    if not ok:
-                                        ledger.refuse("duty", reason, now)
-                                        await ctl.fire_off()
-                                    else:
-                                        if not self.dry:
-                                            await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                                            await ctl.fire_on()
-                                        self.duty.fired(now)
-                                        gun_val = budget.wager()
-                                        dist_px = math.hypot(
-                                            pick[2].center[0] - cannon[0],
-                                            pick[2].center[1] - cannon[1],
-                                        )
-                                        ledger.shot(
-                                            pick[2],
-                                            gun_val,
-                                            features(
-                                                pick[2],
-                                                W,
-                                                H,
-                                                cannon,
-                                                0.0,
-                                                gun_val,
-                                                self.model.rate(pick[2].cls),
-                                                now,
-                                            ),
-                                            contention_s=lt_ms / 1000.0,
-                                            distance_px=dist_px,
-                                            gun=gun_val,
-                                            payout=aim.value_of(pick[2]),
-                                            now=now,
-                                        )
+                    lt_ms = gate_info["lt_ms"]
+                    if not self.dry:
+                        await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                        await ctl.fire_on()
+                    self.duty.fired(now)
+                    gun_val = budget.wager()
+                    dist_px = math.hypot(
+                        pick[2].center[0] - cannon[0],
+                        pick[2].center[1] - cannon[1],
+                    )
+                    ledger.shot(
+                        pick[2],
+                        gun_val,
+                        features(
+                            pick[2],
+                            W,
+                            H,
+                            cannon,
+                            0.0,
+                            gun_val,
+                            self.model.rate(pick[2].cls),
+                            now,
+                        ),
+                        contention_s=lt_ms / 1000.0,
+                        distance_px=dist_px,
+                        gun=gun_val,
+                        payout=aim.value_of(pick[2]),
+                        now=now,
+                    )
                 if pick and aim.should_abandon(now):
                     aim.current = None
-                if not pick or self.dry:
+                if not gate_ok or self.dry:
                     await ctl.fire_off()
 
                 el = max(now - started, 1e-6)

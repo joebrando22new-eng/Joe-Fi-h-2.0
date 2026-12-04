@@ -1,5 +1,6 @@
 """Anchor-confirm balance reader. Confirms or refuses; never originates."""
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import cv2
 import numpy as np
@@ -39,9 +40,9 @@ def _templates(digits_dir=None):
 
 def _match(glyph, tmpl):
     if not tmpl or glyph.size == 0:
-        return None, 0.0
+        return "", 0.0
     g = cv2.resize(glyph, (20, 28))
-    best, label = -1.0, None
+    best, label = -1.0, ""
     for k, t in tmpl.items():
         r = float(cv2.matchTemplate(g, cv2.resize(t, (20, 28)), cv2.TM_CCOEFF_NORMED).max())
         if r > best:
@@ -55,11 +56,11 @@ def parse(glyphs):
         mult, g = SUFFIX[g.pop()], g
     s = "".join(g)
     if not s or len(s) > 12:
-        return None
+        return float("nan")
     try:
         return float(s) * mult
     except ValueError:
-        return None
+        return float("nan")
 
 
 class Verifier:
@@ -106,7 +107,7 @@ class Verifier:
             gb = b["adaptive"][by0:by1, bx0:bx1]
             da, ma = _match(ga, self.tmpl)
             db, mb = _match(gb, self.tmpl)
-            if da is None or db is None or ma < MARGIN_MIN or mb < MARGIN_MIN:
+            if not da or not db or ma < MARGIN_MIN or mb < MARGIN_MIN:
                 return Read(False, 0.0, "low margin")
             if da != db:
                 return Read(False, 0.0, f"disagree {da}/{db}")
@@ -115,7 +116,7 @@ class Verifier:
             digits.append(da)
 
         value = parse(digits)
-        if value is None:
+        if math.isnan(value):
             return Read(False, 0.0, "parse")
         if value < 0:
             return Read(False, 0.0, "negative")
