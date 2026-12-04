@@ -15,6 +15,7 @@ class Track:
     last_seen: float = 0.0
     field_value: int = 0
     field_provenance: str = ""
+    fill: float = 0.0
 
     @property
     def center(self):

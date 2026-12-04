@@ -14,11 +14,13 @@ from aim import Aimer
 from brain import Brain
 from budget import Budget
 from coach import Coach
+from contend import Contention
 from controls import Controls
 import costcal
 from detect import Detector
 from duty import Duty
 from fields import HudReader
+from fill import fill_fraction
 from habits import HabitBook
 from learn import Model, features
 from ledger import Ledger
@@ -70,6 +72,7 @@ class Engine:
         self._hud = None
         self._budget = None
         self.duty = None
+        self.contention = None
         self._calibrating = False
         self._pub = 0.0
 
@@ -217,6 +220,7 @@ class Engine:
             float(cfg["min_gap_ms"]),
             int(cfg["max_per_sec"]),
         )
+        self.contention = Contention()
         coach = Coach(cfg, values, path=str(self.base_dir / "notes.jsonl"))
         params = {
             "allow": list(values),
@@ -332,18 +336,26 @@ class Engine:
                 frame = fr.image
 
                 tracks = det.track(frame, now)
+                for t in tracks:
+                    t.fill, _ = fill_fraction(frame, t.box)
                 if tracks:
                     await asyncio.to_thread(
                         onfield.attach, frame, tracks, prof.get("value_radius", 60)
                     )
                 shot_events = self.observer.update(frame, tracks, now)
-                for cid, _, _, nearest, radial, seat in shot_events:
+                for cid, bx, by, nearest, radial, seat in shot_events:
                     w_val = foreign_wagers.get(seat) if seat else None
                     c_cnt = self.observer.contested(nearest.id) if nearest else 0.0
                     self.profiler.on_shot(cid, now, nearest, c_cnt, radial, wager=w_val)
+                    if nearest is not None and (
+                        (nearest.center[0] - bx) ** 2 + (nearest.center[1] - by) ** 2
+                    ) ** 0.5 < 70.0:
+                        self.contention.note(nearest.id, now)
 
+                live_ids = {t.id for t in tracks}
+                self.contention.prune(live_ids)
                 ledger.resolve(
-                    {t.id for t in tracks},
+                    live_ids,
                     (W, H),
                     self.model,
                     self.observer,
