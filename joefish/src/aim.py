@@ -4,10 +4,15 @@ from learn import features
 
 
 class Aimer:
-    def __init__(self, cfg, values, model, observer, wager_fn, cannon, W, H, book):
+    def __init__(
+        self, cfg, values, model, observer, wager_fn, cannon, W, H, book, target_band=None
+    ):
         self.cfg, self.values, self.model = cfg, values, model
         self.observer, self.wager_fn = observer, wager_fn
         self.anchor, self.W, self.H, self.book = cannon, W, H, book
+        self.target_band = (
+            (float(target_band[0]), float(target_band[1])) if target_band else None
+        )
         self.current, self.since = None, 0.0
 
     def _lead(self, cx, cy, vx, vy):
@@ -33,7 +38,16 @@ class Aimer:
         v, _ = self.value_with_provenance(t)
         return v
 
+    def in_band(self, t, params=None):
+        band = (params or {}).get("target_band") or self.target_band
+        if not band or len(band) != 2:
+            return True
+        v = self.value_of(t)
+        return float(band[0]) <= v <= float(band[1])
+
     def score(self, t, params, now):
+        if not self.in_band(t, params):
+            return 0.0
         if t.cls not in params["allow"] or now - t.last_seen > 0.4:
             return 0.0
         x = features(
@@ -51,25 +65,38 @@ class Aimer:
         s *= params.get("jackpot_boost", {}).get(t.cls, 1.0)
         return s
 
-    def choose(self, tracks, params, now):
+    def select(self, tracks, params, now):
+        if not tracks:
+            self.current = None
+            return None, "no tracks"
+        eligible = [t for t in tracks if self.in_band(t, params)]
+        if not eligible:
+            self.current = None
+            band = (params or {}).get("target_band") or self.target_band
+            reason = f"outside band {band[0]:g}..{band[1]:g}" if band else "outside band"
+            return None, reason
         ranked = sorted(
-            ((self.score(t, params, now), t) for t in tracks),
+            ((self.score(t, params, now), t) for t in eligible),
             key=lambda p: p[0],
             reverse=True,
         )
         if not ranked or ranked[0][0] <= 0:
             self.current = None
-            return None
+            return None, "no eligible target"
         top, best = ranked[0]
         hyst = params.get("hysteresis", self.cfg["hysteresis"])
-        if self.current is not None and any(t.id == self.current.id for t in tracks):
+        if self.current is not None and any(t.id == self.current.id for t in eligible):
             if self.score(self.current, params, now) > top * (1 - hyst):
                 best = self.current
         if best is not self.current:
             self.since = now
         self.current = best
         lx, ly = self._lead(*best.center, *best.velocity)
-        return (lx, ly, best, top)
+        return (lx, ly, best, top), "ok"
+
+    def choose(self, tracks, params, now):
+        pick, _ = self.select(tracks, params, now)
+        return pick
 
     def should_abandon(self, now):
         return self.current is not None and now - self.since > self.book.get("commit_s") * 1.6

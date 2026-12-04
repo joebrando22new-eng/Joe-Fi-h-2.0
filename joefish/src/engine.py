@@ -250,7 +250,16 @@ class Engine:
             path=str(self.base_dir / "returns.jsonl"),
         )
         aim = Aimer(
-            cfg, values, self.model, self.observer, budget.wager, cannon, W, H, self.book
+            cfg,
+            values,
+            self.model,
+            self.observer,
+            budget.wager,
+            cannon,
+            W,
+            H,
+            self.book,
+            target_band=prof["target_band"],
         )
         hud = self._hud = HudReader(
             prof, values, ladder=budget.ladder_values(), foreign=prof.get("hud_foreign")
@@ -436,7 +445,9 @@ class Engine:
                             params,
                         )
 
-                pick = aim.choose(tracks, params, now)
+                pick, band_reason = aim.select(tracks, params, now)
+                if not pick and band_reason.startswith("outside band"):
+                    ledger.refuse("band", band_reason, now)
                 if pick:
                     lt_ms = self.contention.lifetime_ms(pick[2], now)
                     budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
