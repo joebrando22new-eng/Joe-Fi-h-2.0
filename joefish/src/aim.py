@@ -36,9 +36,8 @@ class Aimer:
     def score(self, t, params, now):
         if t.cls not in params["allow"] or now - t.last_seen > 0.4:
             return 0.0
-        c = self.observer.contested(t.id)
         x = features(
-            t, self.W, self.H, self.anchor, c, self.wager_fn(), self.model.rate(t.cls), now
+            t, self.W, self.H, self.anchor, 0.0, self.wager_fn(), self.model.rate(t.cls), now
         )
         s = self.model.score(x, t.cls, max(self.wager_fn(), 1e-6), self.value_of(t))
         toward = (
@@ -47,9 +46,6 @@ class Aimer:
         ) > 0
         s *= 1.0 + self.book.get("radial_pref") * (1 if toward else -1)
         s *= 1.0 + self.book.get("dist_pref") * (1.0 - x[3])
-        tol = self.book.get("contest_tol")
-        if c > tol:
-            s *= 1.0 / (1.0 + 0.55 * (c - tol))
         s *= self.book.class_boost().get(t.cls, 1.0)
         s *= params["priority"].get(t.cls, 1.0)
         s *= params.get("jackpot_boost", {}).get(t.cls, 1.0)

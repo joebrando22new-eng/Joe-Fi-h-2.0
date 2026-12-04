@@ -1,6 +1,7 @@
 """Main real-time pixel-only agent loop coordinating vision, learning, habits, budget, and control."""
 import asyncio
 import base64
+import math
 import queue
 import random
 import threading
@@ -345,12 +346,15 @@ class Engine:
                 shot_events = self.observer.update(frame, tracks, now)
                 for cid, bx, by, nearest, radial, seat in shot_events:
                     w_val = foreign_wagers.get(seat) if seat else None
-                    c_cnt = self.observer.contested(nearest.id) if nearest else 0.0
-                    self.profiler.on_shot(cid, now, nearest, c_cnt, radial, wager=w_val)
-                    if nearest is not None and (
-                        (nearest.center[0] - bx) ** 2 + (nearest.center[1] - by) ** 2
-                    ) ** 0.5 < 70.0:
-                        self.contention.note(nearest.id, now)
+                    self.profiler.on_shot(cid, now, nearest, 0.0, radial, wager=w_val)
+                noted = set()
+                for bx, by in getattr(self.observer, "last_blobs", ()):
+                    for t in tracks:
+                        if t.id not in noted and (
+                            (t.center[0] - bx) ** 2 + (t.center[1] - by) ** 2
+                        ) ** 0.5 < 70.0:
+                            self.contention.note(t.id, now)
+                            noted.add(t.id)
 
                 live_ids = {t.id for t in tracks}
                 self.contention.prune(live_ids)
@@ -395,29 +399,40 @@ class Engine:
 
                 pick = aim.choose(tracks, params, now)
                 if pick:
-                    ok, reason = self.duty.allow(now, pick[3])
-                    if not ok:
-                        ledger.refuse("duty", reason, now)
+                    lt_ms = self.contention.lifetime_ms(pick[2], now)
+                    budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
+                    if lt_ms > budget_ms:
+                        c_reason = (
+                            "uncontested"
+                            if math.isinf(lt_ms)
+                            else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
+                        )
+                        ledger.refuse("contention", c_reason, now)
                         await ctl.fire_off()
                     else:
-                        if not self.dry:
-                            await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                            await ctl.fire_on()
-                        self.duty.fired(now)
-                        ledger.shot(
-                            pick[2],
-                            budget.wager(),
-                            features(
+                        ok, reason = self.duty.allow(now, pick[3])
+                        if not ok:
+                            ledger.refuse("duty", reason, now)
+                            await ctl.fire_off()
+                        else:
+                            if not self.dry:
+                                await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                                await ctl.fire_on()
+                            self.duty.fired(now)
+                            ledger.shot(
                                 pick[2],
-                                W,
-                                H,
-                                cannon,
-                                self.observer.contested(pick[2].id),
                                 budget.wager(),
-                                self.model.rate(pick[2].cls),
-                                now,
-                            ),
-                        )
+                                features(
+                                    pick[2],
+                                    W,
+                                    H,
+                                    cannon,
+                                    0.0,
+                                    budget.wager(),
+                                    self.model.rate(pick[2].cls),
+                                    now,
+                                ),
+                            )
                 if pick and aim.should_abandon(now):
                     aim.current = None
                 if not pick or self.dry:

@@ -301,6 +301,9 @@ def test_dry_run_fires_at_printed_fish_nonzero_spm(tmp_path):
             # Move fish smoothly across middle of tank so MOG2 detects it
             x = 250 + (self.step * 18) % 700
             _draw_fish_with_value(img, x, 260, w=80, h=55, numeral="120")
+            cv2.rectangle(img, (x, 310), (x + 76, 314), (0, 220, 40), -1)
+            if self.step % 2 == 0:
+                cv2.circle(img, (x + 40, 285), 4, (255, 255, 255), -1)
             return Frame(img, time.monotonic())
 
         async def move(self, x, y, held=False):

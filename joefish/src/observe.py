@@ -14,7 +14,7 @@ class Observer:
         self.seat_names = {}
         self.next_id = 0
         self.bullets = deque(maxlen=400)
-        self.contest = defaultdict(float)
+        self.last_blobs = []
 
         # Register our cannon and any known corner seats (inactive until they fire)
         self.our_id = self._register_anchor(self.ours[0], self.ours[1], seat="bl")
@@ -81,7 +81,9 @@ class Observer:
 
     def update(self, frame, tracks, now):
         events = []
-        for b in self._blobs(frame):
+        blobs = self._blobs(frame)
+        self.last_blobs = blobs
+        for b in blobs:
             cid = self._cannon_for(*b, now)
             if cid is not None:
                 self.bullets.append((b[0], b[1], 0.0, 0.0, cid, now))
@@ -104,13 +106,6 @@ class Observer:
                 del self.active[cid]
                 if cid not in self.seat_names:
                     self.cannons.pop(cid, None)
-        self.contest.clear()
-        for bx, by, _, _, oid, bt in self.bullets:
-            if now - bt > 0.5 or self.is_ours(oid):
-                continue
-            for t in tracks:
-                if math.hypot(t.center[0] - bx, t.center[1] - by) < 55:
-                    self.contest[t.id] += 1
         return events
 
     def attribute_cid(self, track, now):
@@ -130,6 +125,3 @@ class Observer:
 
     def others(self):
         return sum(1 for c in self.active if not self.is_ours(c))
-
-    def contested(self, tid):
-        return self.contest.get(tid, 0.0)
