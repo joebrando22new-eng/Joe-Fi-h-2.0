@@ -34,21 +34,22 @@ def data_dir() -> Path:
 
 
 def _seed_data_dir(src: Path, dst: Path) -> None:
-    """Copy default config.yaml and profiles/ into writable data_dir on first frozen run."""
+    """Copy default config.yaml, profiles/, tables/, and digits/ into writable data_dir."""
     dst.mkdir(parents=True, exist_ok=True)
     src_cfg = src / "config.yaml"
     dst_cfg = dst / "config.yaml"
     if src_cfg.exists() and not dst_cfg.exists():
         shutil.copy2(src_cfg, dst_cfg)
 
-    src_prof = src / "profiles"
-    dst_prof = dst / "profiles"
-    dst_prof.mkdir(exist_ok=True)
-    if src_prof.exists():
-        for p in src_prof.glob("*.yaml"):
-            target = dst_prof / p.name
-            if not target.exists():
-                shutil.copy2(p, target)
+    for folder, pattern in (("profiles", "*.yaml"), ("tables", "*.yaml"), ("digits", "*.png")):
+        src_sub = src / folder
+        dst_sub = dst / folder
+        dst_sub.mkdir(exist_ok=True)
+        if src_sub.exists():
+            for p in src_sub.glob(pattern):
+                target = dst_sub / p.name
+                if not target.exists():
+                    shutil.copy2(p, target)
 
 
 def configure_tesseract() -> str | None:

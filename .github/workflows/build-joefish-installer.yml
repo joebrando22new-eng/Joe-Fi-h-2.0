@@ -46,7 +46,7 @@ jobs:
       - name: Run JoeFi$h verification test suite
         working-directory: joefish
         run: |
-          python -m pytest -v tests/test_joefish.py
+          python -m pytest -v
 
       - name: Build single-file JoeFish-Agent.exe via PyInstaller
         working-directory: joefish

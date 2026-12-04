@@ -201,9 +201,11 @@ def test_f8_panic_releases_mouse_before_stopping(tmp_path):
         async def open(self, spec):
             self._img = _make_playfield()
             self._t = 0.0
+            self.frames = 0
 
         async def frame(self, after=0.0, timeout=0.25):
-            await asyncio.sleep(0.01)
+            self.frames += 1
+            await asyncio.sleep(0.01 if self.frames == 1 else 0.25)
             self._t = time.monotonic()
             return Frame(self._img.copy(), self._t)
 
@@ -234,13 +236,15 @@ def test_f8_panic_releases_mouse_before_stopping(tmp_path):
         (ROOT / "config.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
 
-    eng = Engine(base_dir=tmp_path, adapter_factory=lambda _: RecordingAdapter())
+    rec = RecordingAdapter()
+    eng = Engine(base_dir=tmp_path, adapter_factory=lambda _: rec)
     eng.start(dry_run=False, adapter="browser", spec={"url": "https://dragonfury.club"}, slug="golden_toad")
 
     deadline = time.time() + 5.0
-    while eng._ctl is None and time.time() < deadline:
+    while (eng._ctl is None or eng.status["state"] != "running" or rec.frames < 1) and time.time() < deadline:
         time.sleep(0.02)
     assert eng._ctl is not None
+    time.sleep(0.05)
 
     # Simulate active firing
     asyncio.run_coroutine_threadsafe(eng._ctl.fire_on(), eng.loop).result(timeout=2)
@@ -575,17 +579,22 @@ def test_installer_spec_and_frozen_seeding(tmp_path):
     assert "a.binaries" in source and "a.datas" in source
 
     # Verify Inno Setup script and Windows/Unix installers exist
+    iss_file = ROOT / "installer" / "JoeFish_Setup.iss"
     assert (ROOT / "Install_JoeFish.bat").is_file()
     assert (ROOT / "install.sh").is_file()
     assert (ROOT / "installer" / "install_windows.ps1").is_file()
-    assert (ROOT / "installer" / "JoeFish_Setup.iss").is_file()
+    assert iss_file.is_file()
     assert (ROOT / "installer" / "post_install.ps1").is_file()
+    iss_src = iss_file.read_text(encoding="utf-8")
+    assert "tables" in iss_src and "digits" in iss_src
 
-    # Verify frozen data_dir seeding copies default config & profiles without clobbering edits
+    # Verify frozen data_dir seeding copies default config, profiles, tables, and digits without clobbering edits
     dst = tmp_path / "user_data"
     paths_mod._seed_data_dir(ROOT, dst)
     assert (dst / "config.yaml").is_file()
     assert (dst / "profiles" / "golden_toad.yaml").is_file()
+    assert (dst / "tables" / "golden_toad.yaml").is_file()
+    assert (dst / "digits" / "0.png").is_file()
 
     # Modify seeded config and ensure re-seeding preserves user changes
     (dst / "config.yaml").write_text("fps: 60\n", encoding="utf-8")

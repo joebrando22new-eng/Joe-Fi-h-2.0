@@ -37,8 +37,11 @@ Name: "installchromium"; Description: "Install Playwright Chromium browser (requ
 [Files]
 Source: "..\dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\.env.example"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\config.yaml"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "..\profiles\*"; DestDir: "{app}\profiles"; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist
+Source: "..\tables\*"; DestDir: "{app}\tables"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\digits\*"; DestDir: "{app}\digits"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\values\*"; DestDir: "{app}\values"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "post_install.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion

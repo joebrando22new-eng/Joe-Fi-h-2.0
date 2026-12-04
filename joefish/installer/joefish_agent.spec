@@ -6,6 +6,7 @@ Rules (ANTIGRAVITY_RULES.md):
 - Pass `a.binaries` and `a.datas` directly into `EXE()` with NO `COLLECT()` call.
 - Bundled files are resolved at runtime via `sys._MEIPASS` (see `paths.py`).
 """
+import sys
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 playwright_datas = collect_data_files("playwright", include_py_files=False)
@@ -74,6 +75,11 @@ hidden = (
     ]
     + collect_submodules("pynput")
     + collect_submodules("playwright")
+    + (
+        ["win32gui", "win32ui", "win32api", "win32con", "pydirectinput", "pygetwindow"]
+        if sys.platform == "win32"
+        else ["pygetwindow"]
+    )
 )
 
 a = Analysis(

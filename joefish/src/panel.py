@@ -1,5 +1,6 @@
 """FastAPI control panel backend for JoeFi$h."""
 import base64
+import inspect
 import json
 import queue
 import time
@@ -28,7 +29,12 @@ configure_tesseract()
 BASE_DIR = data_dir()
 UI = bundle_dir() / "ui"
 
-app = FastAPI()
+_fastapi_kwargs = (
+    {"telemetry": {"tracing": False, "metrics": False, "logs": False, "operation_spans": False}}
+    if "telemetry" in inspect.signature(FastAPI).parameters
+    else {}
+)
+app = FastAPI(**_fastapi_kwargs)
 eng = Engine(base_dir=BASE_DIR)
 app.mount("/ui", StaticFiles(directory=str(UI)), name="ui")
 DISCOVERY, RUNNER = {}, None
