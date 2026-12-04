@@ -1,4 +1,5 @@
 """Per-session exam state machine: Idle -> Anchored -> Armed -> Firing."""
+from status_gate import check_status
 
 
 class Exam:
@@ -10,7 +11,13 @@ class Exam:
         self.last_accepted = None
         self.last_confirmed_ts = None
 
-    def set_anchor(self, value, min_stake=0.0):
+    def set_anchor(self, value, min_stake=0.0, profile=None, allow_unprofiled=False):
+        if profile is not None:
+            st_ok, st_reason = check_status(
+                profile, allow_unprofiled=allow_unprofiled, arm=True
+            )
+            if not st_ok:
+                return False, st_reason
         if value is None or float(value) <= 0:
             return False, "anchor required"
         v = float(value)

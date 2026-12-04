@@ -54,6 +54,8 @@ def load(dir_=None):
             for k, v in base.items()
         }
         prof = _merge(seed, raw)
+        if prof.get("hud_type") == "moving_pill":
+            prof["status"] = "avoid"
         errs = validate(prof)
         if errs:
             raise ValueError(f"{p.name}: {'; '.join(errs)}")

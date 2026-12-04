@@ -100,7 +100,7 @@ def test_every_refusal_site_produces_nonempty_reason(tmp_path):
         {"allow": ["mid"], "priority": {}},
         1.0,
         cfg,
-        {"min_seats": 5},
+        {"min_seats": 5, "status": "live"},
         budget,
         aimer,
         led,

@@ -36,6 +36,7 @@ from profiler import Profiler
 from profiles import load as load_profile
 from readverify import Verifier
 import registry
+from status_gate import check_status
 from game.golden_toad import GAME
 from tremor import Tremor
 
@@ -84,6 +85,7 @@ class Engine:
         self.verifier = None
         self.exam = None
         self.anchor = None
+        self.allow_unprofiled = False
         self.profile = None
         self._calibrating = False
         self._pub = 0.0
@@ -114,9 +116,29 @@ class Engine:
         ts = time.time() if now is None else float(now)
         return self.ceiling.can_redeem(float(amount), ts)
 
+    def arm(self, anchor):
+        if self.profile is None:
+            return False, "no profile loaded"
+        if self.exam is None:
+            self.exam = Exam()
+        min_stake = float((self.profile.get("stake_ladder") or [0.0])[0])
+        return self.exam.set_anchor(
+            anchor,
+            min_stake=min_stake,
+            profile=self.profile,
+            allow_unprofiled=self.allow_unprofiled,
+        )
+
     def evaluate_fire_gates(
         self, tracks, params, now, cfg, prof, budget, aim, ledger, start_bal, wall_now=None
     ):
+        st_ok, st_reason = check_status(
+            prof, allow_unprofiled=bool(cfg.get("allow_unprofiled", self.allow_unprofiled)), arm=True
+        )
+        if not st_ok:
+            ledger.refuse("status", st_reason, now)
+            return False, "status", st_reason, None
+
         seats = self.observer.others() + 1
         min_seats = int(prof.get("min_seats", 1))
         if seats < min_seats:
@@ -204,17 +226,45 @@ class Engine:
         merged.setdefault("wager_ladder", list(table["stake_ladder"]))
         return merged
 
-    def start(self, dry_run=False, adapter="browser", spec=None, slug=None, attempt=0, anchor=None):
+    def start(
+        self,
+        dry_run=False,
+        adapter="browser",
+        spec=None,
+        slug=None,
+        attempt=0,
+        anchor=None,
+        allow_unprofiled=None,
+    ):
         if self.running():
             return
         self.profile = self._load_selected_profile(slug)
+        cfg_path = self.base_dir / "config.yaml"
+        cfg_allow = False
+        if cfg_path.exists():
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg_allow = bool((yaml.safe_load(f) or {}).get("allow_unprofiled", False))
+        self.allow_unprofiled = cfg_allow if allow_unprofiled is None else bool(allow_unprofiled)
+
+        st_run, st_reason = check_status(
+            self.profile, allow_unprofiled=self.allow_unprofiled, arm=False
+        )
+        if not st_run:
+            raise ValueError(st_reason)
+        if not dry_run and self.profile.get("status") != "live":
+            st_arm, arm_reason = check_status(
+                self.profile, allow_unprofiled=self.allow_unprofiled, arm=True
+            )
+            if not st_arm:
+                raise ValueError(arm_reason)
+
         self.ceiling = Ceiling(
             float(self.profile["ceiling_per_24h"]),
             int(self.profile.get("ceiling_slots", 1)),
             self.profile.get("session_reset_at"),
         )
         self.anchor = anchor
-        self.dry = dry_run
+        self.dry = bool(dry_run or self.profile.get("status") in ("shadow", "unprofiled"))
         self.adapter_kind = adapter
         self.spec = dict(spec or {})
         self.slug = slug
@@ -222,7 +272,7 @@ class Engine:
         self.hit_target = False
         self.stop_evt.clear()
         self.paused = False
-        self.status.update(state="starting", dry=dry_run, error="")
+        self.status.update(state="starting", dry=self.dry, error="")
         self.thread = threading.Thread(target=self._boot, daemon=True)
         self.thread.start()
 
@@ -356,7 +406,12 @@ class Engine:
         self.verifier = Verifier(budget.ladder, digits_dir=digits_dir)
         self.exam = Exam()
         if self.anchor is not None:
-            ok_a, a_reason = self.exam.set_anchor(self.anchor, budget.ladder[0])
+            ok_a, a_reason = self.exam.set_anchor(
+                self.anchor,
+                budget.ladder[0],
+                profile=prof,
+                allow_unprofiled=self.allow_unprofiled,
+            )
             if not ok_a:
                 ledger.refuse("exam", a_reason, time.monotonic())
         coach = Coach(cfg, values, path=str(self.base_dir / "notes.jsonl"))
