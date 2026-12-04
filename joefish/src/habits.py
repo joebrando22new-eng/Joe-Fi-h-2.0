@@ -9,7 +9,6 @@ DEFAULTS = {
     "commit_s": 1.6,
     "radial_pref": -0.35,
     "dist_pref": 0.45,
-    "contest_tol": 1.4,
     "class_mix": {},
 }
 BOUNDS = {
@@ -18,7 +17,6 @@ BOUNDS = {
     "commit_s": (0.4, 5.0),
     "radial_pref": (-1.0, 1.0),
     "dist_pref": (0.0, 1.5),
-    "contest_tol": (0.0, 4.0),
 }
 
 
@@ -41,7 +39,8 @@ class HabitBook:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 for d in json.load(f).get("habits", []):
-                    self.habits[d["name"]] = Habit(**d)
+                    if d.get("name") in DEFAULTS:
+                        self.habits[d["name"]] = Habit(**d)
 
     def adopt(self, incoming):
         for name, (value, mass) in incoming.items():

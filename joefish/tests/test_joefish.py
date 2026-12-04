@@ -22,8 +22,9 @@ from controls import Controls
 import costcal
 from detect import Detector, Track
 from engine import Engine
-from fields import FieldReader, HudReader, normalise
 from game.golden_toad import GAME
+import readverify
+from readverify import Verifier
 from habits import HabitBook
 from learn import Model, features
 from ledger import Ledger
@@ -151,30 +152,41 @@ def test_value_hierarchy_and_provenance():
 
 
 # ---------------------------------------------------------------------------
-# Hard Rule 5: OCR validation gates (normalise, quorum 3/5, jump guard, ladder)
+# Hard Rule 5: Read validation gates (Verifier dual decoder, anchor, jump, delta)
 # ---------------------------------------------------------------------------
 def test_ocr_validation_gates():
-    assert normalise("$1,250.50") == 1250.5
-    assert normalise("2O.OO") == 20.0
-    assert normalise("1.5k") == 1500.0
-    assert normalise("junk!!!") is None
+    assert readverify.parse(["1", "2", "5"]) == 125.0
+    assert readverify.parse(["2", "K"]) == 2000.0
+    assert np.isnan(readverify.parse([]))
+    assert np.isnan(readverify.parse(["X"]))
+
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import make_digits
 
     rect = [150, 555, 110, 30]
-    fr = FieldReader(rect)
-    img = _make_playfield()
-    _draw_hud_text(img, rect, "20.00")
+    v = Verifier([1.0, 2.0], digits_dir=ROOT / "digits")
 
-    # Needs 3-frame quorum before emitting
-    assert fr.read(img, 1.0) is None
-    assert fr.read(img, 1.1) is None
-    assert fr.read(img, 1.2) == 20.0
+    def _frame_digits(num_str):
+        img = _make_playfield()
+        img[555:585, 150:260] = (18, 18, 18)
+        for idx, ch in enumerate(num_str):
+            img[558:582, 156 + idx * 19 : 156 + idx * 19 + 14] = make_digits.render_glyph(ch)
+        return img
 
-    # Sudden >60% jump within 1 second is rejected by jump guard
-    img_jump = _make_playfield()
-    _draw_hud_text(img_jump, rect, "9999")
-    fr.read(img_jump, 1.3)
-    fr.read(img_jump, 1.4)
-    assert fr.read(img_jump, 1.5) is None
+    # Anchor confirmation succeeds; repeated identical read refuses "unconfirmed 0.00"
+    r0 = v.read(_frame_digits("500"), rect, 500.0, None, 1.0)
+    assert r0.confirmed is True and r0.value == 500.0 and r0.reason == "anchor"
+    r_same = v.read(_frame_digits("500"), rect, 500.0, 500.0, 1.0)
+    assert r_same.confirmed is False and r_same.reason == "unconfirmed 0.00"
+
+    # Sudden >25% jump refused; exact stake delta confirmed; blank crop refused
+    r_jump = v.read(_frame_digits("999"), rect, 500.0, 500.0, 1.0)
+    assert r_jump.confirmed is False and r_jump.reason == "jump"
+    r_delta = v.read(_frame_digits("499"), rect, 500.0, 500.0, 1.0)
+    assert r_delta.confirmed is True and r_delta.value == 499.0 and r_delta.reason == "delta"
+    r_blank = v.read(_make_playfield(), rect, 500.0, 500.0, 1.0)
+    assert r_blank.confirmed is False and r_blank.reason.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -269,14 +281,14 @@ def test_foreign_seats_counting_and_wilson_gate():
     p = Profiler(W, H)
     t = Track(1, "golden_koi", (500, 300, 580, 360))
     for i in range(79):
-        p.on_shot(1, 1.0 + i * 0.2, t, 0.0, -0.4, wager=2.0)
+        p.on_shot(1, 1.0 + i * 0.2, t, -0.4, wager=2.0)
         if i % 2 == 0:
             p.on_kill(1)
     assert p.reputation(1) == 0.0
     assert p.habits(1) is None
 
     # 80th shot crosses gate
-    p.on_shot(1, 1.0 + 79 * 0.2, t, 0.0, -0.4, wager=2.0)
+    p.on_shot(1, 1.0 + 79 * 0.2, t, -0.4, wager=2.0)
     assert p.reputation(1) > 0.35
     h = p.habits(1)
     assert h is not None and h["cadence_hz"] > 0

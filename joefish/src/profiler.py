@@ -14,12 +14,11 @@ class Profiler:
         self.commit = defaultdict(list)
         self.radial = defaultdict(list)
         self.dist = defaultdict(list)
-        self.contest = defaultdict(list)
         self.holds = defaultdict(int)
         self.bursts = defaultdict(int)
         self.wagers = defaultdict(list)
 
-    def on_shot(self, cid, now, track, contest, radial, wager=None):
+    def on_shot(self, cid, now, track, radial, wager=None):
         q = self.shots[cid]
         gap = now - q[-1] if q else 9.0
         q.append(now)
@@ -36,7 +35,6 @@ class Profiler:
                 min(1.0, math.hypot(cx - self.W / 2, cy - self.H) / (self.H * 1.2))
             )
             self.classes[cid][track.cls] += 1
-            self.contest[cid].append(contest)
             self.commit[cid].append(now)
 
     def on_kill(self, cid):
@@ -77,9 +75,6 @@ class Profiler:
             "dist_pref": sum(self.dist[cid]) / len(self.dist[cid])
             if self.dist[cid]
             else 0.45,
-            "contest_tol": sum(self.contest[cid]) / len(self.contest[cid])
-            if self.contest[cid]
-            else 1.2,
             "class_mix": {c: k / ct for c, k in self.classes[cid].items()},
         }
 

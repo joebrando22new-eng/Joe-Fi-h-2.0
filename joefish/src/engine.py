@@ -24,7 +24,6 @@ import costcal
 from detect import Detector
 from duty import Duty
 from exam import Exam
-from fields import HudReader
 from fill import fill_fraction
 from habits import HabitBook
 from learn import Model, features
@@ -78,7 +77,6 @@ class Engine:
         self.book = None
         self.profiler = None
         self._ctl = None
-        self._hud = None
         self._budget = None
         self.duty = None
         self.contention = None
@@ -307,12 +305,28 @@ class Engine:
 
     def measure_cost(self, cannon, samples=4, timeout=60):
         """Run cost calibration on the engine's event loop and apply immediately to budget."""
-        if not self.running() or not self.loop or not self._ctl or not self._hud:
+        if not self.running() or not self.loop or not self._ctl or not self.verifier:
             return None
         self._calibrating = True
         try:
+            bal_box = ((self.profile or {}).get("hud_fields") or {}).get("balance")
+            anchor = (
+                self.status.get("balance")
+                if self.status.get("balance") is not None
+                else self.anchor
+            )
+            ladder = self._budget.ladder if self._budget is not None else None
             fut = asyncio.run_coroutine_threadsafe(
-                costcal.measure(self.adapter, self._ctl, self._hud, cannon, samples=samples),
+                costcal.measure(
+                    self.adapter,
+                    self._ctl,
+                    self.verifier,
+                    cannon,
+                    samples=samples,
+                    box=bal_box,
+                    anchor=anchor,
+                    ladder=ladder,
+                ),
                 self.loop,
             )
             costs = fut.result(timeout)
@@ -396,9 +410,6 @@ class Engine:
             self.book,
             target_band=prof["target_band"],
         )
-        hud = self._hud = HudReader(
-            prof, values, ladder=budget.ladder_values(), foreign=prof.get("hud_foreign")
-        )
         self.duty = Duty(
             float(prof.get("ev_floor", cfg["ev_floor"])),
             float(cfg["min_gap_ms"]),
@@ -439,22 +450,12 @@ class Engine:
         last_hud_crop = None
         probe_sent = False
         samples, task, env_task = [], None, None
-        foreign_wagers = {}
         start_bal = cfg["start_balance"]
         jp_baseline = None
 
         async def strategise(frame, now):
-            state = await asyncio.to_thread(hud.update, frame, now)
-            bal = state.get("balance")
-            if bal is not None:
-                self.status["balance"] = bal
-                budget.set_balance(bal, cfg["goal"]["fraction"])
-                policy.note(bal)
-                if policy.halt(bal):
-                    self.hit_target = True
-                    self.log(f"target hit {bal}")
-                    self.stop_evt.set()
-                    return
+            bal = self.status["balance"]
+            state = {"balance": bal, "wager": budget.wager()}
 
             d = {}
             if brain.configured():
@@ -500,10 +501,6 @@ class Engine:
 
         async def scan_env(frame, now):
             nonlocal jp_baseline
-            fh = await asyncio.to_thread(hud.update_foreign, frame, now)
-            for seat, info in fh.items():
-                if info.get("wager") is not None:
-                    foreign_wagers[seat] = info["wager"]
             jp = await asyncio.to_thread(onfield.read_jackpot, frame, prof.get("jackpot_rect"))
             if jp:
                 self.status["jackpot"] = jp["max"]
@@ -556,8 +553,7 @@ class Engine:
                     )
                 shot_events = self.observer.update(frame, tracks, now)
                 for cid, bx, by, nearest, radial, seat in shot_events:
-                    w_val = foreign_wagers.get(seat) if seat else None
-                    self.profiler.on_shot(cid, now, nearest, 0.0, radial, wager=w_val)
+                    self.profiler.on_shot(cid, now, nearest, radial)
                 noted = set()
                 for bx, by in getattr(self.observer, "last_blobs", ()):
                     for t in tracks:

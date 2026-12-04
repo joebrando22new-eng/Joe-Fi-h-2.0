@@ -1,46 +1,97 @@
-"""Measure real cost per wager level from the balance delta. Levels are abstract."""
+"""Measure real cost per wager level from the verified balance delta."""
 import asyncio
-import time
 
 
-async def _read_balance(adapter, hud, reads=4):
-    """Obtain a validated balance reading from HudReader (or dict-like hud)."""
-    if not hasattr(hud, "update"):
-        return hud.get("balance")
+async def _read_balance(
+    adapter,
+    reader,
+    box=None,
+    anchor=None,
+    last_accepted=None,
+    stake_hint=0.0,
+    reads=6,
+):
+    """Obtain a confirmed balance reading from Verifier (or dict-like test double)."""
+    if not hasattr(reader, "read"):
+        return reader.get("balance") if hasattr(reader, "get") else None
     last_ts = 0.0
-    bal = None
     for _ in range(reads):
         fr = await adapter.frame(after=last_ts, timeout=0.25)
         if fr.image is not None:
             last_ts = fr.ts
-            state = hud.update(fr.image, time.monotonic())
-            if state.get("balance") is not None:
-                bal = state["balance"]
+            r = reader.read(fr.image, box, anchor, last_accepted, stake_hint)
+            if r.confirmed:
+                return r.value
         await asyncio.sleep(0.03)
-    return bal if bal is not None else hud.get("balance")
+    return None
 
 
-async def measure(adapter, ctl, hud, cannon, samples=4, levels=(1, 2, 3)):
-    """Measure per-level shot cost from validated balance deltas.
+async def measure(
+    adapter,
+    ctl,
+    reader,
+    cannon,
+    samples=4,
+    levels=(1, 2, 3),
+    box=None,
+    anchor=None,
+    ladder=None,
+):
+    """Measure per-level shot cost from verified balance deltas.
 
     Returns dict mapping int level -> measured cost per shot.
     """
     costs = {}
+    last_accepted = None
+    cur_anchor = anchor
+    if hasattr(reader, "read") and cur_anchor is not None:
+        confirmed = await _read_balance(
+            adapter, reader, box=box, anchor=cur_anchor, last_accepted=None, stake_hint=0.0
+        )
+        if confirmed is not None:
+            last_accepted = confirmed
+
     for level in levels:
         for _ in range(level - 1):
             await ctl.tap("+")
             await asyncio.sleep(0.12)
+        stake_hint = (
+            float(ladder[level - 1])
+            if ladder is not None and 0 <= level - 1 < len(ladder)
+            else 0.0
+        )
         deltas = []
         for _ in range(samples):
-            before = await _read_balance(adapter, hud)
+            if hasattr(reader, "read"):
+                before = last_accepted
+                if before is None and cur_anchor is not None:
+                    before = await _read_balance(
+                        adapter,
+                        reader,
+                        box=box,
+                        anchor=cur_anchor,
+                        last_accepted=None,
+                        stake_hint=stake_hint,
+                    )
+            else:
+                before = await _read_balance(adapter, reader)
             await ctl.aim(*cannon)
             await ctl.fire_on()
             await asyncio.sleep(0.16)
             await ctl.fire_off()
             await asyncio.sleep(0.30)
-            after = await _read_balance(adapter, hud)
+            after = await _read_balance(
+                adapter,
+                reader,
+                box=box,
+                anchor=cur_anchor,
+                last_accepted=before,
+                stake_hint=stake_hint,
+            )
             if before is not None and after is not None and after < before:
                 deltas.append(before - after)
+                last_accepted = after
+                cur_anchor = after
         if deltas:
             deltas.sort()
             costs[int(level)] = round(deltas[len(deltas) // 2], 4)

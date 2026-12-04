@@ -21,6 +21,7 @@ from hotkeys import install
 import overlay_import
 from paths import bundle_dir, configure_tesseract, data_dir
 import profiles
+import registry
 from returns import board as return_board
 
 configure_tesseract()
@@ -79,9 +80,29 @@ def put_cfg(patch: dict = Body(...)):
     return {"ok": True}
 
 
+def _tables_dir():
+    tdir = BASE_DIR / "tables"
+    return tdir if tdir.exists() else (bundle_dir() / "tables")
+
+
+def _merged_profile(slug: str):
+    tables = registry.load(_tables_dir())
+    tbl = tables.get(slug, {})
+    geom_path = BASE_DIR / "profiles" / f"{slug}.yaml"
+    if not geom_path.exists():
+        geom_path = bundle_dir() / "profiles" / f"{slug}.yaml"
+    geom = {}
+    if geom_path.exists():
+        with open(geom_path, encoding="utf-8") as f:
+            geom = yaml.safe_load(f) or {}
+    if not tbl and not geom:
+        raise HTTPException(status_code=404, detail=f"unknown profile {slug}")
+    return {**geom, **tbl}
+
+
 @app.get("/api/profile/{slug}")
 def get_profile(slug: str):
-    return load(f"profiles/{slug}.yaml")
+    return _merged_profile(slug)
 
 
 @app.put("/api/profile/{slug}")
@@ -97,7 +118,25 @@ def put_profile(slug: str, patch: dict = Body(...)):
 
 @app.get("/api/profiles")
 def profile_list():
-    return profiles.listing()
+    tables = registry.load(_tables_dir())
+    geom_by_slug = {row["slug"]: row for row in profiles.listing()}
+    out = []
+    for slug, tbl in tables.items():
+        g = geom_by_slug.get(slug, {})
+        out.append(
+            {
+                "slug": slug,
+                "display": tbl.get("display", slug),
+                "status": tbl.get("status"),
+                "platform": tbl.get("platform"),
+                "signature": g.get("signature") or f"{tbl.get('platform', 'local')}/{slug}",
+                "adapter": g.get("adapter") or "browser",
+                "classes": len(tbl.get("classes") or {}) or g.get("classes", 0),
+                "target_band": tbl.get("target_band"),
+                "stake_ladder": tbl.get("stake_ladder"),
+            }
+        )
+    return out
 
 
 @app.get("/api/windows")
@@ -221,13 +260,15 @@ def apply_overlay(slug: str, body: dict = Body(...)):
 def run_costcal(slug: str):
     if not eng.running():
         return {"error": "start the engine first"}
-    prof = load(f"profiles/{slug}.yaml")
+    prof = _merged_profile(slug)
     costs = eng.measure_cost(tuple(prof["cannon_anchor"]))
     if not costs:
         return {"error": "cost calibration produced no deltas", "costs": {}}
-    prof["cost_per_level"] = costs
-    prof["cost_provenance"] = "measured"
-    save(f"profiles/{slug}.yaml", prof)
+    geom_path = BASE_DIR / "profiles" / f"{slug}.yaml"
+    geom = load(f"profiles/{slug}.yaml") if geom_path.exists() else {}
+    geom["cost_per_level"] = costs
+    geom["cost_provenance"] = "measured"
+    save(f"profiles/{slug}.yaml", geom)
     return {"costs": costs, "provenance": "measured"}
 
 
@@ -343,12 +384,8 @@ def can_redeem(amount: float = 0.0, slug: str = "golden_toad"):
         ok, reason = eng.can_redeem(amount)
         return {"ok": ok, "reason": reason}
     from ceiling import Ceiling
-    import registry
 
-    tdir = BASE_DIR / "tables"
-    if not tdir.exists():
-        tdir = bundle_dir() / "tables"
-    prof = registry.load(tdir).get(slug)
+    prof = registry.load(_tables_dir()).get(slug)
     if not prof:
         return {"ok": False, "reason": f"unknown profile {slug}"}
     c = Ceiling(

@@ -13,16 +13,21 @@ from adapters import make
 from budget import Budget
 from controls import Controls
 import costcal
-from fields import HudReader
+from readverify import Verifier
+import registry
 from tremor import Tremor
 
 
-async def run(slug, samples):
+async def run(slug, samples, anchor):
     with open(ROOT / "config.yaml", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    tables = registry.load(ROOT / "tables")
+    if slug not in tables:
+        raise ValueError(f"unknown profile {slug}")
     prof_path = ROOT / "profiles" / f"{slug}.yaml"
     with open(prof_path, encoding="utf-8") as f:
-        prof = yaml.safe_load(f)
+        geom = yaml.safe_load(f) or {}
+    prof = {**geom, **tables[slug]}
 
     adapter = make(prof.get("adapter", cfg["adapter"]))
     spec = {
@@ -36,16 +41,23 @@ async def run(slug, samples):
         tremor = Tremor(cfg["tremor"]["sigma_px"], cfg["tremor"]["saccade_p"])
         ctl = Controls(adapter, cfg, tremor)
         budget = Budget(cfg, cfg["start_balance"], prof)
-        values = {k: (float(v["value"]), int(v["shots_est"])) for k, v in prof["values"].items()}
-        hud = HudReader(prof, values, ladder=budget.ladder_values())
+        verifier = Verifier(budget.ladder, digits_dir=ROOT / "digits")
+        bal_box = (prof.get("hud_fields") or {}).get("balance")
         costs = await costcal.measure(
-            adapter, ctl, hud, tuple(prof["cannon_anchor"]), samples=samples
+            adapter,
+            ctl,
+            verifier,
+            tuple(prof["cannon_anchor"]),
+            samples=samples,
+            box=bal_box,
+            anchor=anchor,
+            ladder=budget.ladder,
         )
         if costs:
-            prof["cost_per_level"] = costs
-            prof["cost_provenance"] = "measured"
+            geom["cost_per_level"] = costs
+            geom["cost_provenance"] = "measured"
             with open(prof_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(prof, f, sort_keys=False)
+                yaml.safe_dump(geom, f, sort_keys=False)
         print("Measured cost_per_level:", costs)
         return costs
     finally:
@@ -56,5 +68,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--slug", default="golden_toad")
     p.add_argument("--samples", type=int, default=4)
+    p.add_argument("--anchor", type=float, required=True)
     args = p.parse_args()
-    asyncio.run(run(args.slug, args.samples))
+    asyncio.run(run(args.slug, args.samples, args.anchor))
