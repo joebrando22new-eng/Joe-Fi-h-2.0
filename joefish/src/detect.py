@@ -34,11 +34,13 @@ class Track:
 class Detector:
     def __init__(self, profile, values, cannon, threshold=0.34):
         self.values, self.threshold, self.cannon = values, threshold, cannon
-        self.centroids = {
-            c["name"]: np.float32(c["centroid"])
-            for c in profile.get("classes", [])
-            if c.get("centroid")
-        }
+        self.hsv = profile.get("hsv") or {}
+        classes = profile.get("classes", [])
+        self.centroids = (
+            {c["name"]: np.float32(c["centroid"]) for c in classes if isinstance(c, dict) and c.get("centroid")}
+            if isinstance(classes, list)
+            else {}
+        )
         self.bg = cv2.createBackgroundSubtractorMOG2(history=90, varThreshold=26)
         self.tracks, self._next = {}, 0
 
@@ -63,23 +65,51 @@ class Detector:
                 best, name = d, k
         return name if best < self.threshold else None
 
+    def _mask_frac(self, hsv_crop, key):
+        rng = self.hsv.get(key)
+        if not rng or len(rng) != 2:
+            return 0.0
+        lo = np.array(rng[0], dtype=np.uint8)
+        hi = np.array(rng[1], dtype=np.uint8)
+        return float((cv2.inRange(hsv_crop, lo, hi) > 0).mean())
+
+    def _pick(self, *candidates):
+        for c in candidates:
+            if c in self.values:
+                return c
+        return next(iter(self.values), candidates[-1])
+
     def _classify_gold(self, crop):
-        """No learned clusters yet: gold hue + size decides the class."""
+        """Classify using merged profile HSV ranges + size when no learned centroids exist."""
         if crop.size == 0:
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        h, s, v = hsv[:, :, 0].mean(), hsv[:, :, 1].mean(), hsv[:, :, 2].mean()
         hh, ww = crop.shape[:2]
+        area = hh * ww
+        if self.hsv:
+            red_f = max(self._mask_frac(hsv, "red"), self._mask_frac(hsv, "crimson"))
+            gold_f = self._mask_frac(hsv, "gold")
+            if red_f > 0.12 and red_f >= gold_f:
+                if area > 9500:
+                    return self._pick("boss", "golden_dragon", "crimson")
+                return self._pick("crimson", "gold", "octopus")
+            if gold_f > 0.12:
+                if area > 9500:
+                    return self._pick("boss", "golden_dragon", "gold")
+                return self._pick("gold", "golden_koi", "octopus")
+            if area > 1800:
+                return self._pick("mid", "blue_fish", "small")
+            return self._pick("small", "small_fish")
+        h, s, v = hsv[:, :, 0].mean(), hsv[:, :, 1].mean(), hsv[:, :, 2].mean()
         if not (s > 90 and v > 110):
-            return "small_fish"
-        gold = 12 <= h <= 40
-        if not gold:
-            return "small_fish"
-        if hh * ww > 9000:
-            return "golden_dragon"
-        if hh * ww > 4500:
-            return "golden_koi"
-        return "octopus"
+            return self._pick("small", "small_fish")
+        if not (12 <= h <= 40):
+            return self._pick("small", "small_fish")
+        if area > 9000:
+            return self._pick("boss", "golden_dragon")
+        if area > 4500:
+            return self._pick("gold", "golden_koi")
+        return self._pick("crimson", "octopus")
 
     def track(self, frame, now):
         mask = self.bg.apply(frame)
