@@ -7,13 +7,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from adapters.adb import AdbAdapter
 from adapters.window import WindowAdapter
 from attempts import AttemptRunner
+from config_valid import ensure_valid_config, with_defaults
 import discover
 from engine import Engine
 from hotkeys import install
@@ -67,9 +68,13 @@ def put_cfg(patch: dict = Body(...)):
     for k, v in patch.items():
         if k in cfg:
             if isinstance(cfg[k], dict) and isinstance(v, dict):
-                cfg[k].update(v)
+                cfg[k] = {**cfg[k], **v}
             else:
                 cfg[k] = v
+    try:
+        cfg = ensure_valid_config(with_defaults(cfg))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     save("config.yaml", cfg)
     return {"ok": True}
 

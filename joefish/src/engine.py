@@ -17,6 +17,7 @@ from brain import Brain
 from budget import Budget
 from ceiling import Ceiling
 from coach import Coach
+from config_valid import ensure_valid_config, with_defaults
 from contend import Contention
 from controls import Controls
 import costcal
@@ -240,10 +241,12 @@ class Engine:
             return
         self.profile = self._load_selected_profile(slug)
         cfg_path = self.base_dir / "config.yaml"
-        cfg_allow = False
-        if cfg_path.exists():
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg_allow = bool((yaml.safe_load(f) or {}).get("allow_unprofiled", False))
+        if not cfg_path.exists():
+            cfg_path = bundle_dir() / "config.yaml"
+        with open(cfg_path, encoding="utf-8") as f:
+            raw_cfg = yaml.safe_load(f) or {}
+        cfg = ensure_valid_config(with_defaults(raw_cfg))
+        cfg_allow = bool(cfg.get("allow_unprofiled", False))
         self.allow_unprofiled = cfg_allow if allow_unprofiled is None else bool(allow_unprofiled)
 
         st_run, st_reason = check_status(
@@ -337,8 +340,12 @@ class Engine:
 
     async def _loop(self):
         prof = self.profile or self._load_selected_profile(self.slug)
-        with open(self.base_dir / "config.yaml", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
+        cfg_path = self.base_dir / "config.yaml"
+        if not cfg_path.exists():
+            cfg_path = bundle_dir() / "config.yaml"
+        with open(cfg_path, encoding="utf-8") as f:
+            raw_cfg = yaml.safe_load(f) or {}
+        cfg = ensure_valid_config(with_defaults(raw_cfg))
         W, H = prof["rect"][2], prof["rect"][3]
 
         open_spec = dict(self.spec)

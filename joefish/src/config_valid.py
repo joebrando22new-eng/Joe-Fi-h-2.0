@@ -1,0 +1,249 @@
+"""Fail-closed configuration defaults and validation for config.yaml."""
+from copy import deepcopy
+
+DEFAULTS = {
+    "url": "https://dragonfury.club",
+    "profile_dir": "./chrome-profile",
+    "adapter": "browser",
+    "viewport": [1366, 768],
+    "fps": 30,
+    "wager_up_key": "+",
+    "wager_down_key": "-",
+    "bullet_speed_px_s": 2200,
+    "still_px": 6,
+    "hysteresis": 0.18,
+    "reaction_ms": 90,
+    "stale_ms": 500,
+    "tremor": {
+        "sigma_px": 1.4,
+        "saccade_p": 0.05,
+    },
+    "budget": {
+        "max_level": 10,
+        "refill_shots": 30,
+        "floor_frac": 0.35,
+        "ceiling_frac": 1.0,
+    },
+    "goal": {
+        "target": 1000,
+        "fraction": 0.07,
+        "ratchet": 0.30,
+        "deposit": 20,
+        "max_attempts": 25,
+        "max_spend": 500,
+        "cooldown_s": 45,
+        "auto_switch": False,
+    },
+    "coach": {
+        "every_s": 180,
+    },
+    "jackpot": {
+        "chase_ratio": 2.0,
+        "grand_ratio": 0.8,
+    },
+    "start_balance": 20,
+    "ev_floor": 0.8,
+    "min_gap_ms": 90,
+    "max_per_sec": 8,
+    "latency_budget_ms": 150,
+    "burst_ms": 250,
+    "freshness_ms": 1500,
+    "allow_unprofiled": False,
+}
+
+ADAPTERS = ("browser", "window", "adb")
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def with_defaults(cfg: dict | None) -> dict:
+    """Return a deep copy of DEFAULTS updated with cfg (1-level nested dict merge)."""
+    out = deepcopy(DEFAULTS)
+    if not isinstance(cfg, dict):
+        return out
+    for k, v in cfg.items():
+        if isinstance(out.get(k), dict) and isinstance(v, dict):
+            out[k].update(v)
+        else:
+            out[k] = deepcopy(v)
+    return out
+
+
+def validate_config(cfg: dict) -> list[str]:
+    """Validate every config key, type, and bound; return human-readable error strings."""
+    e: list[str] = []
+    if not isinstance(cfg, dict):
+        return ["config must be a mapping"]
+
+    for req in DEFAULTS:
+        if req not in cfg:
+            e.append(f"missing key {req}")
+    if e:
+        return e
+
+    for sk in ("url", "profile_dir", "wager_up_key", "wager_down_key"):
+        v = cfg.get(sk)
+        if not isinstance(v, str) or not v.strip():
+            e.append(f"{sk} must be a non-empty string")
+
+    if cfg.get("adapter") not in ADAPTERS:
+        e.append(f"adapter {cfg.get('adapter')!r} not in {ADAPTERS}")
+
+    vp = cfg.get("viewport")
+    if (
+        not isinstance(vp, (list, tuple))
+        or len(vp) != 2
+        or not (_is_int(vp[0]) and _is_int(vp[1]))
+        or vp[0] <= 0
+        or vp[1] <= 0
+    ):
+        e.append(f"viewport invalid: {vp!r}")
+
+    fps = cfg.get("fps")
+    if not _is_int(fps) or not (1 <= fps <= 240):
+        e.append(f"fps out of range 1..240: {fps!r}")
+
+    if not _is_num(cfg.get("bullet_speed_px_s")) or cfg["bullet_speed_px_s"] <= 0:
+        e.append(f"bullet_speed_px_s must be > 0: {cfg.get('bullet_speed_px_s')!r}")
+    if not _is_num(cfg.get("still_px")) or cfg["still_px"] < 0:
+        e.append(f"still_px must be >= 0: {cfg.get('still_px')!r}")
+    if not _is_num(cfg.get("hysteresis")) or not (0.0 <= cfg["hysteresis"] <= 1.0):
+        e.append(f"hysteresis out of range 0..1: {cfg.get('hysteresis')!r}")
+    if not _is_num(cfg.get("reaction_ms")) or cfg["reaction_ms"] < 0:
+        e.append(f"reaction_ms must be >= 0: {cfg.get('reaction_ms')!r}")
+    if not _is_num(cfg.get("stale_ms")) or cfg["stale_ms"] <= 0:
+        e.append(f"stale_ms must be > 0: {cfg.get('stale_ms')!r}")
+
+    trem = cfg.get("tremor")
+    if not isinstance(trem, dict):
+        e.append("tremor must be a mapping")
+    else:
+        for k in DEFAULTS["tremor"]:
+            if k not in trem:
+                e.append(f"missing tremor.{k}")
+        if "sigma_px" in trem and (not _is_num(trem["sigma_px"]) or trem["sigma_px"] < 0):
+            e.append(f"tremor.sigma_px must be >= 0: {trem['sigma_px']!r}")
+        if "saccade_p" in trem and (
+            not _is_num(trem["saccade_p"]) or not (0.0 <= trem["saccade_p"] <= 1.0)
+        ):
+            e.append(f"tremor.saccade_p out of range 0..1: {trem['saccade_p']!r}")
+
+    bud = cfg.get("budget")
+    if not isinstance(bud, dict):
+        e.append("budget must be a mapping")
+    else:
+        for k in DEFAULTS["budget"]:
+            if k not in bud:
+                e.append(f"missing budget.{k}")
+        if "max_level" in bud and (not _is_int(bud["max_level"]) or bud["max_level"] < 1):
+            e.append(f"budget.max_level must be int >= 1: {bud['max_level']!r}")
+        if "refill_shots" in bud and (
+            not _is_int(bud["refill_shots"]) or bud["refill_shots"] < 1
+        ):
+            e.append(f"budget.refill_shots must be int >= 1: {bud['refill_shots']!r}")
+        if "floor_frac" in bud and (
+            not _is_num(bud["floor_frac"]) or not (0.0 <= bud["floor_frac"] <= 1.0)
+        ):
+            e.append(f"budget.floor_frac out of range 0..1: {bud['floor_frac']!r}")
+        if "ceiling_frac" in bud and (
+            not _is_num(bud["ceiling_frac"]) or not (0.0 < bud["ceiling_frac"] <= 1.0)
+        ):
+            e.append(f"budget.ceiling_frac out of range (0, 1]: {bud['ceiling_frac']!r}")
+        if (
+            "floor_frac" in bud
+            and "ceiling_frac" in bud
+            and _is_num(bud["floor_frac"])
+            and _is_num(bud["ceiling_frac"])
+            and bud["floor_frac"] > bud["ceiling_frac"]
+        ):
+            e.append("budget.floor_frac must be <= budget.ceiling_frac")
+
+    goal = cfg.get("goal")
+    if not isinstance(goal, dict):
+        e.append("goal must be a mapping")
+    else:
+        for k in DEFAULTS["goal"]:
+            if k not in goal:
+                e.append(f"missing goal.{k}")
+        if "target" in goal and (not _is_num(goal["target"]) or goal["target"] <= 0):
+            e.append(f"goal.target must be > 0: {goal['target']!r}")
+        if "fraction" in goal and (
+            not _is_num(goal["fraction"]) or not (0.0 < goal["fraction"] <= 1.0)
+        ):
+            e.append(f"goal.fraction out of range (0, 1]: {goal['fraction']!r}")
+        if "ratchet" in goal and (
+            not _is_num(goal["ratchet"]) or not (0.0 <= goal["ratchet"] <= 1.0)
+        ):
+            e.append(f"goal.ratchet out of range 0..1: {goal['ratchet']!r}")
+        if "deposit" in goal and (not _is_num(goal["deposit"]) or goal["deposit"] < 0):
+            e.append(f"goal.deposit must be >= 0: {goal['deposit']!r}")
+        if "max_attempts" in goal and (
+            not _is_int(goal["max_attempts"]) or goal["max_attempts"] < 1
+        ):
+            e.append(f"goal.max_attempts must be int >= 1: {goal['max_attempts']!r}")
+        if "max_spend" in goal and (not _is_num(goal["max_spend"]) or goal["max_spend"] < 0):
+            e.append(f"goal.max_spend must be >= 0: {goal['max_spend']!r}")
+        if "cooldown_s" in goal and (
+            not _is_num(goal["cooldown_s"]) or goal["cooldown_s"] < 0
+        ):
+            e.append(f"goal.cooldown_s must be >= 0: {goal['cooldown_s']!r}")
+        if "auto_switch" in goal and not isinstance(goal["auto_switch"], bool):
+            e.append(f"goal.auto_switch must be bool: {goal['auto_switch']!r}")
+
+    coach = cfg.get("coach")
+    if not isinstance(coach, dict):
+        e.append("coach must be a mapping")
+    else:
+        if "every_s" not in coach:
+            e.append("missing coach.every_s")
+        elif not _is_num(coach["every_s"]) or coach["every_s"] <= 0:
+            e.append(f"coach.every_s must be > 0: {coach['every_s']!r}")
+
+    jp = cfg.get("jackpot")
+    if not isinstance(jp, dict):
+        e.append("jackpot must be a mapping")
+    else:
+        for k in DEFAULTS["jackpot"]:
+            if k not in jp:
+                e.append(f"missing jackpot.{k}")
+        if "chase_ratio" in jp and (
+            not _is_num(jp["chase_ratio"]) or jp["chase_ratio"] <= 0
+        ):
+            e.append(f"jackpot.chase_ratio must be > 0: {jp['chase_ratio']!r}")
+        if "grand_ratio" in jp and (
+            not _is_num(jp["grand_ratio"]) or jp["grand_ratio"] <= 0
+        ):
+            e.append(f"jackpot.grand_ratio must be > 0: {jp['grand_ratio']!r}")
+
+    if not _is_num(cfg.get("start_balance")) or cfg["start_balance"] < 0:
+        e.append(f"start_balance must be >= 0: {cfg.get('start_balance')!r}")
+    if not _is_num(cfg.get("ev_floor")) or not (0.0 < cfg["ev_floor"] <= 10.0):
+        e.append(f"ev_floor out of range (0, 10]: {cfg.get('ev_floor')!r}")
+    if not _is_num(cfg.get("min_gap_ms")) or cfg["min_gap_ms"] < 0:
+        e.append(f"min_gap_ms must be >= 0: {cfg.get('min_gap_ms')!r}")
+    if not _is_int(cfg.get("max_per_sec")) or not (1 <= cfg["max_per_sec"] <= 100):
+        e.append(f"max_per_sec out of range 1..100: {cfg.get('max_per_sec')!r}")
+    if not _is_num(cfg.get("latency_budget_ms")) or cfg["latency_budget_ms"] < 0:
+        e.append(f"latency_budget_ms must be >= 0: {cfg.get('latency_budget_ms')!r}")
+    if not _is_num(cfg.get("burst_ms")) or cfg["burst_ms"] < 0:
+        e.append(f"burst_ms must be >= 0: {cfg.get('burst_ms')!r}")
+    if not _is_num(cfg.get("freshness_ms")) or cfg["freshness_ms"] <= 0:
+        e.append(f"freshness_ms must be > 0: {cfg.get('freshness_ms')!r}")
+    if not isinstance(cfg.get("allow_unprofiled"), bool):
+        e.append(f"allow_unprofiled must be bool: {cfg.get('allow_unprofiled')!r}")
+
+    return e
+
+
+def ensure_valid_config(cfg: dict) -> dict:
+    """Validate cfg and raise ValueError on any invalid or missing key."""
+    errs = validate_config(cfg)
+    if errs:
+        raise ValueError("; ".join(errs))
+    return cfg
