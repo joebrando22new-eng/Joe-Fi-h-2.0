@@ -326,6 +326,40 @@ def attempts_stop():
     return {"ok": True}
 
 
+@app.get("/api/can_redeem")
+def can_redeem(amount: float = 0.0, slug: str = "golden_toad"):
+    if eng.ceiling is not None:
+        ok, reason = eng.can_redeem(amount)
+        return {"ok": ok, "reason": reason}
+    from ceiling import Ceiling
+    import registry
+
+    tdir = BASE_DIR / "tables"
+    if not tdir.exists():
+        tdir = bundle_dir() / "tables"
+    prof = registry.load(tdir).get(slug)
+    if not prof:
+        return {"ok": False, "reason": f"unknown profile {slug}"}
+    c = Ceiling(
+        float(prof["ceiling_per_24h"]),
+        int(prof.get("ceiling_slots", 1)),
+        prof.get("session_reset_at"),
+    )
+    ok, reason = c.can_redeem(float(amount), time.time())
+    return {"ok": ok, "reason": reason}
+
+
+@app.post("/api/redeem")
+def record_redeem(body: dict = Body(...)):
+    amount = float(body.get("amount", 0.0))
+    now = time.time()
+    ok, reason = eng.can_redeem(amount, now)
+    if not ok:
+        return {"ok": False, "reason": reason}
+    eng.ceiling.record(amount, now)
+    return {"ok": True, "reason": "ok"}
+
+
 @app.get("/api/attempts")
 def attempts_state():
     return {

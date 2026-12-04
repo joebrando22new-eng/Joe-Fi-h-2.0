@@ -14,6 +14,7 @@ from adapters import make
 from aim import Aimer
 from brain import Brain
 from budget import Budget
+from ceiling import Ceiling
 from coach import Coach
 from contend import Contention
 from controls import Controls
@@ -76,6 +77,7 @@ class Engine:
         self._budget = None
         self.duty = None
         self.contention = None
+        self.ceiling = None
         self.profile = None
         self._calibrating = False
         self._pub = 0.0
@@ -99,6 +101,12 @@ class Engine:
             except Exception:
                 pass
         self.stop_evt.set()
+
+    def can_redeem(self, amount, now=None):
+        if self.ceiling is None:
+            return False, "no ceiling configured"
+        ts = time.time() if now is None else float(now)
+        return self.ceiling.can_redeem(float(amount), ts)
 
     def _load_selected_profile(self, slug):
         if not slug or not str(slug).strip():
@@ -136,6 +144,11 @@ class Engine:
         if self.running():
             return
         self.profile = self._load_selected_profile(slug)
+        self.ceiling = Ceiling(
+            float(self.profile["ceiling_per_24h"]),
+            int(self.profile.get("ceiling_slots", 1)),
+            self.profile.get("session_reset_at"),
+        )
         self.dry = dry_run
         self.adapter_kind = adapter
         self.spec = dict(spec or {})
@@ -329,6 +342,14 @@ class Engine:
 
             prev_level = budget.level
             want = budget.resize(policy.choose_level(bal), bal)
+            if want > prev_level and self.ceiling is not None:
+                gain = max(0.0, float(bal if bal is not None else start_bal) - float(start_bal))
+                ok_ceil, ceil_reason = self.ceiling.can_redeem(
+                    gain + budget.ladder[want - 1], time.time()
+                )
+                if not ok_ceil:
+                    want = budget.resize(prev_level, bal)
+                    ledger.refuse("ceiling", ceil_reason, time.monotonic())
             if want != prev_level and not self.dry:
                 key = cfg["wager_up_key"] if want > prev_level else cfg["wager_down_key"]
                 for _ in range(abs(want - prev_level)):
@@ -456,40 +477,49 @@ class Engine:
                         ledger.refuse("budget", arm_reason, now)
                         await ctl.fire_off()
                     else:
-                        lt_ms = self.contention.lifetime_ms(pick[2], now)
-                        budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
-                        if lt_ms > budget_ms:
-                            c_reason = (
-                                "uncontested"
-                                if math.isinf(lt_ms)
-                                else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
-                            )
-                            ledger.refuse("contention", c_reason, now)
+                        ceil_ok, ceil_reason = (
+                            self.ceiling.can_redeem(max(0.0, float(bal_chk) - float(start_bal)), time.time())
+                            if self.ceiling is not None
+                            else (True, "ok")
+                        )
+                        if not ceil_ok:
+                            ledger.refuse("ceiling", ceil_reason, now)
                             await ctl.fire_off()
                         else:
-                            ok, reason = self.duty.allow(now, pick[3])
-                            if not ok:
-                                ledger.refuse("duty", reason, now)
+                            lt_ms = self.contention.lifetime_ms(pick[2], now)
+                            budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
+                            if lt_ms > budget_ms:
+                                c_reason = (
+                                    "uncontested"
+                                    if math.isinf(lt_ms)
+                                    else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
+                                )
+                                ledger.refuse("contention", c_reason, now)
                                 await ctl.fire_off()
                             else:
-                                if not self.dry:
-                                    await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                                    await ctl.fire_on()
-                                self.duty.fired(now)
-                                ledger.shot(
-                                    pick[2],
-                                    budget.wager(),
-                                    features(
+                                ok, reason = self.duty.allow(now, pick[3])
+                                if not ok:
+                                    ledger.refuse("duty", reason, now)
+                                    await ctl.fire_off()
+                                else:
+                                    if not self.dry:
+                                        await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                                        await ctl.fire_on()
+                                    self.duty.fired(now)
+                                    ledger.shot(
                                         pick[2],
-                                        W,
-                                        H,
-                                        cannon,
-                                        0.0,
                                         budget.wager(),
-                                        self.model.rate(pick[2].cls),
-                                        now,
-                                    ),
-                                )
+                                        features(
+                                            pick[2],
+                                            W,
+                                            H,
+                                            cannon,
+                                            0.0,
+                                            budget.wager(),
+                                            self.model.rate(pick[2].cls),
+                                            now,
+                                        ),
+                                    )
                 if pick and aim.should_abandon(now):
                     aim.current = None
                 if not pick or self.dry:
