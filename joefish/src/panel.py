@@ -230,7 +230,13 @@ def run_costcal(slug: str):
 def start(body: dict = Body(...)):
     if eng.running():
         return {"ok": False, "error": "already running"}
-    eng.start(bool(body.get("dry")), body["adapter"], body["spec"], body["slug"])
+    eng.start(
+        bool(body.get("dry")),
+        body["adapter"],
+        body["spec"],
+        body["slug"],
+        anchor=body.get("anchor"),
+    )
     return {"ok": True}
 
 

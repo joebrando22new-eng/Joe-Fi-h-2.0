@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 import cv2
+import numpy as np
 import yaml
 
 from adapters import make
@@ -21,6 +22,7 @@ from controls import Controls
 import costcal
 from detect import Detector
 from duty import Duty
+from exam import Exam
 from fields import HudReader
 from fill import fill_fraction
 from habits import HabitBook
@@ -32,6 +34,7 @@ from paths import bundle_dir, configure_tesseract, data_dir
 from policy import TargetPolicy
 from profiler import Profiler
 from profiles import load as load_profile
+from readverify import Verifier
 import registry
 from game.golden_toad import GAME
 from tremor import Tremor
@@ -78,6 +81,9 @@ class Engine:
         self.duty = None
         self.contention = None
         self.ceiling = None
+        self.verifier = None
+        self.exam = None
+        self.anchor = None
         self.profile = None
         self._calibrating = False
         self._pub = 0.0
@@ -140,7 +146,7 @@ class Engine:
         merged.setdefault("wager_ladder", list(table["stake_ladder"]))
         return merged
 
-    def start(self, dry_run=False, adapter="browser", spec=None, slug=None, attempt=0):
+    def start(self, dry_run=False, adapter="browser", spec=None, slug=None, attempt=0, anchor=None):
         if self.running():
             return
         self.profile = self._load_selected_profile(slug)
@@ -149,6 +155,7 @@ class Engine:
             int(self.profile.get("ceiling_slots", 1)),
             self.profile.get("session_reset_at"),
         )
+        self.anchor = anchor
         self.dry = dry_run
         self.adapter_kind = adapter
         self.spec = dict(spec or {})
@@ -283,6 +290,17 @@ class Engine:
             int(cfg["max_per_sec"]),
         )
         self.contention = Contention()
+        digits_dir = (
+            (self.base_dir / "digits")
+            if (self.base_dir / "digits").exists()
+            else (bundle_dir() / "digits")
+        )
+        self.verifier = Verifier(budget.ladder, digits_dir=digits_dir)
+        self.exam = Exam()
+        if self.anchor is not None:
+            ok_a, a_reason = self.exam.set_anchor(self.anchor, budget.ladder[0])
+            if not ok_a:
+                ledger.refuse("exam", a_reason, time.monotonic())
         coach = Coach(cfg, values, path=str(self.base_dir / "notes.jsonl"))
         params = {
             "allow": list(values),
@@ -298,6 +316,8 @@ class Engine:
         started = time.monotonic()
         last_tick = last_brain = last_sample = last_copy = last_env = last_occ_log = 0.0
         last_occ_msg = ""
+        last_hud_crop = None
+        probe_sent = False
         samples, task, env_task = [], None, None
         foreign_wagers = {}
         start_bal = cfg["start_balance"]
@@ -468,6 +488,52 @@ class Engine:
                             params,
                         )
 
+                bal_box = (prof.get("hud_fields") or {}).get("balance")
+                if bal_box and self.exam.state != "Idle":
+                    hx, hy, hw, hh = [int(v) for v in bal_box]
+                    hud_crop = frame[hy : hy + hh, hx : hx + hw]
+                    if hud_crop.size > 0 and (
+                        last_hud_crop is None
+                        or hud_crop.shape != last_hud_crop.shape
+                        or float(
+                            np.abs(
+                                hud_crop.astype(np.int16) - last_hud_crop.astype(np.int16)
+                            ).mean()
+                        )
+                        > 0.5
+                    ):
+                        last_hud_crop = hud_crop.copy()
+                        r = self.verifier.read(
+                            frame,
+                            bal_box,
+                            self.exam.anchor,
+                            self.exam.last_accepted,
+                            budget.wager(),
+                        )
+                        _, r_reason = self.exam.on_read(r, now, budget.ladder[0])
+                        if r.confirmed:
+                            self.status["balance"] = r.value
+                            budget.set_balance(r.value, cfg["goal"]["fraction"])
+                            policy.note(r.value)
+                            if policy.halt(r.value):
+                                self.hit_target = True
+                                self.log(f"target hit {r.value}")
+                                self.stop_evt.set()
+                                break
+                        else:
+                            ledger.refuse("read", r_reason, now)
+                        if (
+                            self.exam.state == "Anchored"
+                            and self.exam.last_accepted is not None
+                            and not probe_sent
+                            and not self.dry
+                        ):
+                            probe_sent = True
+                            await ctl.aim(*cannon)
+                            await ctl.fire_on()
+                            await asyncio.sleep(0.12)
+                            await ctl.fire_off()
+
                 seats = self.observer.others() + 1
                 min_seats = int(prof.get("min_seats", 1))
                 if seats < min_seats:
@@ -484,55 +550,62 @@ class Engine:
                     if not pick and band_reason.startswith("outside band"):
                         ledger.refuse("band", band_reason, now)
                 if pick:
-                    bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
-                    arm_ok, arm_reason = budget.can_arm(bal_chk)
-                    if not arm_ok:
-                        ledger.refuse("budget", arm_reason, now)
+                    ex_ok, ex_reason = self.exam.can_fire(now, cfg["freshness_ms"])
+                    if not ex_ok:
+                        ledger.refuse("exam", ex_reason, now)
                         await ctl.fire_off()
                     else:
-                        ceil_ok, ceil_reason = (
-                            self.ceiling.can_redeem(max(0.0, float(bal_chk) - float(start_bal)), time.time())
-                            if self.ceiling is not None
-                            else (True, "ok")
-                        )
-                        if not ceil_ok:
-                            ledger.refuse("ceiling", ceil_reason, now)
+                        bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
+                        arm_ok, arm_reason = budget.can_arm(bal_chk)
+                        if not arm_ok:
+                            self.exam.hard_refusal(arm_reason)
+                            ledger.refuse("budget", arm_reason, now)
                             await ctl.fire_off()
                         else:
-                            lt_ms = self.contention.lifetime_ms(pick[2], now)
-                            budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
-                            if lt_ms > budget_ms:
-                                c_reason = (
-                                    "uncontested"
-                                    if math.isinf(lt_ms)
-                                    else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
-                                )
-                                ledger.refuse("contention", c_reason, now)
+                            ceil_ok, ceil_reason = (
+                                self.ceiling.can_redeem(max(0.0, float(bal_chk) - float(start_bal)), time.time())
+                                if self.ceiling is not None
+                                else (True, "ok")
+                            )
+                            if not ceil_ok:
+                                self.exam.hard_refusal(ceil_reason)
+                                ledger.refuse("ceiling", ceil_reason, now)
                                 await ctl.fire_off()
                             else:
-                                ok, reason = self.duty.allow(now, pick[3])
-                                if not ok:
-                                    ledger.refuse("duty", reason, now)
+                                lt_ms = self.contention.lifetime_ms(pick[2], now)
+                                budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
+                                if lt_ms > budget_ms:
+                                    c_reason = (
+                                        "uncontested"
+                                        if math.isinf(lt_ms)
+                                        else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
+                                    )
+                                    ledger.refuse("contention", c_reason, now)
                                     await ctl.fire_off()
                                 else:
-                                    if not self.dry:
-                                        await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                                        await ctl.fire_on()
-                                    self.duty.fired(now)
-                                    ledger.shot(
-                                        pick[2],
-                                        budget.wager(),
-                                        features(
+                                    ok, reason = self.duty.allow(now, pick[3])
+                                    if not ok:
+                                        ledger.refuse("duty", reason, now)
+                                        await ctl.fire_off()
+                                    else:
+                                        if not self.dry:
+                                            await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                                            await ctl.fire_on()
+                                        self.duty.fired(now)
+                                        ledger.shot(
                                             pick[2],
-                                            W,
-                                            H,
-                                            cannon,
-                                            0.0,
                                             budget.wager(),
-                                            self.model.rate(pick[2].cls),
-                                            now,
-                                        ),
-                                    )
+                                            features(
+                                                pick[2],
+                                                W,
+                                                H,
+                                                cannon,
+                                                0.0,
+                                                budget.wager(),
+                                                self.model.rate(pick[2].cls),
+                                                now,
+                                            ),
+                                        )
                 if pick and aim.should_abandon(now):
                     aim.current = None
                 if not pick or self.dry:

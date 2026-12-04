@@ -23,7 +23,7 @@ def main(a):
     )
     for i in range(a.attempts):
         e = Engine(base_dir=BASE_DIR)
-        e.start(a.dry, a.adapter, spec, a.slug, attempt=i + 1)
+        e.start(a.dry, a.adapter, spec, a.slug, attempt=i + 1, anchor=a.anchor)
         if e.thread is not None:
             e.thread.join()
         if e.hit_target:
@@ -42,5 +42,6 @@ if __name__ == "__main__":
     p.add_argument("--slug", default="golden_toad")
     p.add_argument("--attempts", type=int, default=1)
     p.add_argument("--dry", action="store_true")
+    p.add_argument("--anchor", type=float, default=None)
     p.add_argument("--config", default="config.yaml")
     main(p.parse_args())

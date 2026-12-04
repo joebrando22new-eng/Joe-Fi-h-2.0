@@ -287,6 +287,9 @@ def test_foreign_seats_counting_and_wilson_gate():
 # ---------------------------------------------------------------------------
 def test_dry_run_fires_at_printed_fish_nonzero_spm(tmp_path):
     presses = []
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import make_digits
 
     class FishMovieAdapter(Adapter):
         name = "fake"
@@ -298,6 +301,11 @@ def test_dry_run_fires_at_printed_fish_nonzero_spm(tmp_path):
             await asyncio.sleep(0.02)
             self.step += 1
             img = _make_playfield()
+            # Render 7-segment HUD balance: anchor 500 (< goal.target 1000) first, then -1 stake steps
+            img[555:585, 150:260] = (18, 18, 18)
+            bal_val = 500 if self.step <= 2 else max(100, 499 - eng.status["shots"])
+            for idx, ch in enumerate(f"{bal_val:03d}"):
+                img[558:582, 156 + idx * 19 : 156 + idx * 19 + 14] = make_digits.render_glyph(ch)
             # Move fish smoothly across middle of tank so MOG2 detects it
             x = 250 + (self.step * 18) % 700
             _draw_fish_with_value(img, x, 260, w=80, h=55, numeral="40")
@@ -330,12 +338,18 @@ def test_dry_run_fires_at_printed_fish_nonzero_spm(tmp_path):
     (tmp_path / "profiles" / "golden_toad.yaml").write_text(
         (ROOT / "profiles" / "golden_toad.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
-    (tmp_path / "config.yaml").write_text(
-        (ROOT / "config.yaml").read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    cfg["start_balance"] = 200
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
     eng = Engine(base_dir=tmp_path, adapter_factory=lambda _: FishMovieAdapter())
-    eng.start(dry_run=True, adapter="browser", spec={"url": "https://dragonfury.club"}, slug="golden_toad")
+    eng.start(
+        dry_run=True,
+        adapter="browser",
+        spec={"url": "https://dragonfury.club"},
+        slug="golden_toad",
+        anchor=500.0,
+    )
     deadline = time.time() + 6.0
     while eng.status["shots"] < 3 and time.time() < deadline:
         time.sleep(0.05)

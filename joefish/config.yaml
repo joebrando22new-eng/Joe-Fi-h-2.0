@@ -22,3 +22,4 @@ min_gap_ms: 90
 max_per_sec: 8
 latency_budget_ms: 150
 burst_ms: 250
+freshness_ms: 1500
