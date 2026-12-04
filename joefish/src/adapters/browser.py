@@ -1,6 +1,8 @@
 """Browser adapter using CDP screencast frames and synthetic CDP input only (zero DOM reads)."""
 import asyncio
 import base64
+import os
+from pathlib import Path
 import sys
 import cv2
 import numpy as np
@@ -8,6 +10,7 @@ from playwright.async_api import async_playwright
 
 from .base import Adapter, Frame
 from controls import KEYS
+from paths import configure_playwright_browsers, install_playwright_chromium
 
 
 class BrowserAdapter(Adapter):
@@ -23,12 +26,24 @@ class BrowserAdapter(Adapter):
         if sys.platform == "win32":
             args.extend(["--use-gl=angle", "--use-angle=d3d11"])
 
+        browsers_dir = configure_playwright_browsers()
+        profile_dir = spec.get("profile_dir", "./chrome-profile")
+        launch_kwargs = {
+            "headless": bool(spec.get("headless", False)),
+            "viewport": {"width": self.vw, "height": self.vh},
+            "args": args,
+        }
+        if spec.get("executable_path"):
+            launch_kwargs["executable_path"] = spec["executable_path"]
+        if spec.get("channel"):
+            launch_kwargs["channel"] = spec["channel"]
+
         self.pw = await async_playwright().start()
-        self.ctx = await self.pw.chromium.launch_persistent_context(
-            spec.get("profile_dir", "./chrome-profile"),
-            headless=bool(spec.get("headless", False)),
-            viewport={"width": self.vw, "height": self.vh},
-            args=args,
+        self.ctx = await self._launch_context(
+            profile_dir,
+            launch_kwargs,
+            browsers_dir=browsers_dir,
+            log_fn=spec.get("on_log"),
         )
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
         await self.page.goto(spec["url"], wait_until="domcontentloaded")
@@ -40,6 +55,48 @@ class BrowserAdapter(Adapter):
         await self.cdp.send(
             "Page.startScreencast",
             {"format": "jpeg", "quality": 85, "everyNthFrame": 1},
+        )
+
+    async def _launch_context(self, profile_dir, launch_kwargs, browsers_dir="", log_fn=None):
+        """Launch persistent Chromium context, auto-installing Chromium or falling back to Chrome/Edge."""
+        if "executable_path" in launch_kwargs or "channel" in launch_kwargs:
+            return await self.pw.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+
+        exe = self.pw.chromium.executable_path
+        if exe and Path(exe).is_file():
+            return await self.pw.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+
+        msg = f"Playwright Chromium not found in {browsers_dir}; installing browser (first run)..."
+        print(msg, flush=True)
+        if callable(log_fn):
+            log_fn(msg)
+
+        await self.pw.stop()
+        ok, install_msg = await asyncio.to_thread(install_playwright_chromium)
+        self.pw = await async_playwright().start()
+
+        exe = self.pw.chromium.executable_path
+        if ok and exe and Path(exe).is_file():
+            return await self.pw.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+
+        last_err = None
+        for channel in ("chrome", "msedge"):
+            try:
+                if callable(log_fn):
+                    log_fn(f"Falling back to system browser channel: {channel}")
+                return await self.pw.chromium.launch_persistent_context(
+                    profile_dir, **launch_kwargs, channel=channel
+                )
+            except Exception as exc:
+                last_err = exc
+
+        await self.pw.stop()
+        cache_dir = browsers_dir or os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+        detail = install_msg or (str(last_err) if last_err else "Chromium executable missing")
+        raise RuntimeError(
+            f"Chromium browser not found in {cache_dir} and auto-install failed. "
+            f"Run 'JoeFish-Agent.exe --install-browsers' (or 'playwright install chromium') "
+            f"with internet access, or install Google Chrome / Microsoft Edge. Details: {detail}"
         )
 
     def _resolve(self, fixed):

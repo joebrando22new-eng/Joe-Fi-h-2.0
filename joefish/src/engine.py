@@ -30,7 +30,7 @@ from learn import Model, features
 from ledger import Ledger
 from observe import Observer
 import onfield
-from paths import bundle_dir, configure_tesseract, data_dir
+from paths import bundle_dir, configure_playwright_browsers, configure_tesseract, data_dir
 from policy import TargetPolicy
 from profiler import Profiler
 from profiles import load as load_profile
@@ -46,6 +46,7 @@ BASE_DIR = data_dir()
 class Engine:
     def __init__(self, base_dir=None, adapter_factory=None):
         configure_tesseract()
+        configure_playwright_browsers()
         self.base_dir = Path(base_dir) if base_dir else data_dir()
         self._make_adapter = adapter_factory or make
         self.frames, self.events = queue.Queue(maxsize=2), queue.Queue()
@@ -364,9 +365,14 @@ class Engine:
 
         open_spec = dict(self.spec)
         open_spec.setdefault("rect", prof["rect"])
-        open_spec.setdefault("profile_dir", cfg.get("profile_dir", "./chrome-profile"))
+        raw_profile_dir = open_spec.get("profile_dir") or cfg.get("profile_dir", "./chrome-profile")
+        p_dir = Path(raw_profile_dir).expanduser()
+        if not p_dir.is_absolute():
+            p_dir = (self.base_dir / p_dir).resolve()
+        open_spec["profile_dir"] = str(p_dir)
         open_spec.setdefault("viewport", cfg.get("viewport", [1366, 768]))
         open_spec.setdefault("fps", cfg.get("fps", 30))
+        open_spec.setdefault("on_log", self.log)
 
         a = self.adapter = self._make_adapter(self.adapter_kind)
         await a.open(open_spec)

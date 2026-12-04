@@ -34,9 +34,15 @@ if ($InstallTesseract) {
 }
 
 if ($InstallChromium) {
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
-    if ($py) {
-        & $py.Source -m playwright install chromium 2>$null
+    $AppDir = Split-Path -Parent $PSScriptRoot
+    $AgentExe = Join-Path $AppDir "JoeFish-Agent.exe"
+    if (Test-Path $AgentExe) {
+        & $AgentExe --install-browsers
+    } else {
+        $py = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+        if ($py) {
+            & $py.Source -m playwright install chromium 2>$null
+        }
     }
 }

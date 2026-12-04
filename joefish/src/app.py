@@ -1,11 +1,16 @@
 """Launch JoeFi$h web control panel on a free localhost port."""
 import os
 import socket
+import sys
 import threading
 import webbrowser
 import uvicorn
 
-from paths import configure_tesseract
+from paths import (
+    configure_playwright_browsers,
+    configure_tesseract,
+    install_playwright_chromium,
+)
 import panel
 
 
@@ -26,6 +31,12 @@ def _resolve_bind():
 
 if __name__ == "__main__":
     configure_tesseract()
+    configure_playwright_browsers()
+    if "--install-browsers" in sys.argv[1:]:
+        ok, msg = install_playwright_chromium(stream_output=True)
+        if not ok and msg:
+            print(msg, file=sys.stderr, flush=True)
+        raise SystemExit(0 if ok else 1)
     host, port = _resolve_bind()
     browse_host = "127.0.0.1" if host == "0.0.0.0" else host
     url = f"http://{browse_host}:{port}/"

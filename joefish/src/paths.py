@@ -1,6 +1,7 @@
 """Runtime path resolution supporting both source execution and PyInstaller frozen builds."""
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,6 +51,66 @@ def _seed_data_dir(src: Path, dst: Path) -> None:
                 target = dst_sub / p.name
                 if not target.exists():
                     shutil.copy2(p, target)
+
+
+def default_playwright_browsers_dir() -> Path:
+    """Persistent Playwright browser cache matching Playwright's default registry directory."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "ms-playwright"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "ms-playwright"
+
+
+def configure_playwright_browsers() -> str:
+    """Ensure PLAYWRIGHT_BROWSERS_PATH points to a persistent directory.
+
+    Playwright's transport.py forces ``PLAYWRIGHT_BROWSERS_PATH=0`` in frozen
+    PyInstaller builds when the variable is unset, causing lookups inside the
+    ephemeral ``_MEI...\\playwright\\driver\\package\\.local-browsers`` folder
+    where Chromium is not bundled.
+    """
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path and env_path != "0":
+        return env_path
+    if env_path == "0":
+        local_browsers = bundle_dir() / "playwright" / "driver" / "package" / ".local-browsers"
+        if not is_frozen() or (local_browsers.is_dir() and any(local_browsers.iterdir())):
+            return env_path
+    resolved = str(default_playwright_browsers_dir())
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = resolved
+    return resolved
+
+
+def install_playwright_chromium(stream_output: bool = False) -> tuple[bool, str]:
+    """Install Playwright's Chromium binary via the bundled driver (no system Python required)."""
+    browsers_dir = configure_playwright_browsers()
+    if browsers_dir and browsers_dir != "0":
+        Path(browsers_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+        driver_executable, driver_cli = compute_driver_executable()
+        env = get_driver_env()
+        env["PLAYWRIGHT_BROWSERS_PATH"] = browsers_dir
+        kwargs = {"env": env}
+        if not stream_output:
+            kwargs["capture_output"] = True
+            kwargs["text"] = True
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [driver_executable, driver_cli, "install", "chromium"],
+            **kwargs,
+        )
+        if stream_output:
+            return proc.returncode == 0, ""
+        msg = (proc.stderr or proc.stdout or "").strip()
+        return proc.returncode == 0, msg
+    except Exception as exc:
+        return False, str(exc)
 
 
 def configure_tesseract() -> str | None:

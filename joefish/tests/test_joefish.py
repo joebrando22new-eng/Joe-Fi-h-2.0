@@ -601,3 +601,127 @@ def test_installer_spec_and_frozen_seeding(tmp_path):
     paths_mod._seed_data_dir(ROOT, dst)
     assert (dst / "config.yaml").read_text(encoding="utf-8") == "fps: 60\n"
 
+    # Verify post_install.ps1 uses bundled JoeFish-Agent.exe --install-browsers
+    post_ps1 = (ROOT / "installer" / "post_install.ps1").read_text(encoding="utf-8")
+    assert "JoeFish-Agent.exe" in post_ps1 and "--install-browsers" in post_ps1
+
+
+def test_frozen_playwright_browsers_path_and_fallback(tmp_path, monkeypatch):
+    import os
+    import adapters.browser as browser_mod
+    import paths as paths_mod
+
+    # Simulate frozen PyInstaller runtime with empty _MEIPASS
+    meipass = tmp_path / "_MEI_fake"
+    meipass.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+
+    # 1. Unset PLAYWRIGHT_BROWSERS_PATH -> resolves to persistent ms-playwright dir (not "0" / _MEI)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    resolved = paths_mod.configure_playwright_browsers()
+    assert resolved == str(paths_mod.default_playwright_browsers_dir())
+    assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == resolved
+    assert "_MEI_fake" not in resolved
+
+    # 2. PLAYWRIGHT_BROWSERS_PATH="0" with no bundled .local-browsers -> overridden to persistent dir
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    assert paths_mod.configure_playwright_browsers() == resolved
+    assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == resolved
+
+    # 3. Explicit custom PLAYWRIGHT_BROWSERS_PATH -> respected
+    custom = str(tmp_path / "custom-browsers")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", custom)
+    assert paths_mod.configure_playwright_browsers() == custom
+
+    # 4. BrowserAdapter._launch_context auto-installs missing Chromium, then launches
+    fake_chrome = tmp_path / "chrome.exe"
+    install_calls = []
+
+    class FakeChromium:
+        def __init__(self, exe_path):
+            self.executable_path = str(exe_path)
+            self.launched = []
+
+        async def launch_persistent_context(self, profile_dir, **kwargs):
+            self.launched.append((profile_dir, kwargs))
+            return {"profile_dir": profile_dir, "kwargs": kwargs}
+
+    class FakePW:
+        def __init__(self, exe_path):
+            self.chromium = FakeChromium(exe_path)
+            self.stopped = False
+
+        async def stop(self):
+            self.stopped = True
+
+    class FakeAsyncPW:
+        async def start(self):
+            return FakePW(fake_chrome)
+
+    def fake_install():
+        install_calls.append(True)
+        fake_chrome.write_bytes(b"fake")
+        return True, ""
+
+    monkeypatch.setattr(browser_mod, "install_playwright_chromium", fake_install)
+    monkeypatch.setattr(browser_mod, "async_playwright", lambda: FakeAsyncPW())
+
+    ba = BrowserAdapter()
+    ba.pw = FakePW(fake_chrome)
+    logs = []
+    ctx = asyncio.run(
+        ba._launch_context(
+            str(tmp_path / "prof"),
+            {"headless": True, "viewport": {"width": 1366, "height": 768}, "args": []},
+            browsers_dir=custom,
+            log_fn=logs.append,
+        )
+    )
+    assert len(install_calls) == 1
+    assert ctx["profile_dir"] == str(tmp_path / "prof")
+    assert "channel" not in ctx["kwargs"]
+    assert any("installing browser" in m.lower() for m in logs)
+
+    # 5. If auto-install fails (offline), BrowserAdapter falls back to system chrome/msedge channel
+    missing_chrome = tmp_path / "missing_chrome.exe"
+
+    class FallbackChromium:
+        def __init__(self):
+            self.executable_path = str(missing_chrome)
+            self.attempts = []
+
+        async def launch_persistent_context(self, profile_dir, **kwargs):
+            ch = kwargs.get("channel")
+            self.attempts.append(ch)
+            if ch == "msedge":
+                return {"channel": "msedge"}
+            raise RuntimeError(f"channel {ch} unavailable")
+
+    class FallbackPW:
+        def __init__(self):
+            self.chromium = FallbackChromium()
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(browser_mod, "install_playwright_chromium", lambda: (False, "offline"))
+    monkeypatch.setattr(
+        browser_mod,
+        "async_playwright",
+        lambda: type("Starter", (), {"start": staticmethod(lambda: asyncio.sleep(0, result=FallbackPW()))})(),
+    )
+
+    ba2 = BrowserAdapter()
+    ba2.pw = FallbackPW()
+    ctx2 = asyncio.run(
+        ba2._launch_context(
+            str(tmp_path / "prof2"),
+            {"headless": True, "viewport": {"width": 1366, "height": 768}, "args": []},
+            browsers_dir=custom,
+        )
+    )
+    assert ctx2 == {"channel": "msedge"}
+    assert ba2.pw.chromium.attempts == ["chrome", "msedge"]
+
+

@@ -20,12 +20,13 @@ import discover
 from engine import Engine
 from hotkeys import install
 import overlay_import
-from paths import bundle_dir, configure_tesseract, data_dir
+from paths import bundle_dir, configure_playwright_browsers, configure_tesseract, data_dir
 import profiles
 import registry
 from returns import board as return_board
 
 configure_tesseract()
+configure_playwright_browsers()
 BASE_DIR = data_dir()
 UI = bundle_dir() / "ui"
 
