@@ -296,7 +296,8 @@ class Engine:
         self.log("started" + (" (dry)" if self.dry else ""))
 
         started = time.monotonic()
-        last_tick = last_brain = last_sample = last_copy = last_env = 0.0
+        last_tick = last_brain = last_sample = last_copy = last_env = last_occ_log = 0.0
+        last_occ_msg = ""
         samples, task, env_task = [], None, None
         foreign_wagers = {}
         start_bal = cfg["start_balance"]
@@ -467,9 +468,21 @@ class Engine:
                             params,
                         )
 
-                pick, band_reason = aim.select(tracks, params, now)
-                if not pick and band_reason.startswith("outside band"):
-                    ledger.refuse("band", band_reason, now)
+                seats = self.observer.others() + 1
+                min_seats = int(prof.get("min_seats", 1))
+                if seats < min_seats:
+                    occ_reason = f"seats {seats}/{min_seats}"
+                    ledger.refuse("occupancy", occ_reason, now)
+                    if occ_reason != last_occ_msg or now - last_occ_log >= 1.0:
+                        self.log(f"occupancy {occ_reason}")
+                        last_occ_msg = occ_reason
+                        last_occ_log = now
+                    await ctl.fire_off()
+                    pick = None
+                else:
+                    pick, band_reason = aim.select(tracks, params, now)
+                    if not pick and band_reason.startswith("outside band"):
+                        ledger.refuse("band", band_reason, now)
                 if pick:
                     bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
                     arm_ok, arm_reason = budget.can_arm(bal_chk)

@@ -304,6 +304,8 @@ def test_dry_run_fires_at_printed_fish_nonzero_spm(tmp_path):
             cv2.rectangle(img, (x, 310), (x + 76, 314), (0, 220, 40), -1)
             if self.step % 2 == 0:
                 cv2.circle(img, (x + 40, 285), 4, (255, 255, 255), -1)
+                for fx, fy in ((148, 25), (680, 25), (1188, 25), (1178, 565)):
+                    cv2.circle(img, (fx, fy), 4, (255, 255, 255), -1)
             return Frame(img, time.monotonic())
 
         async def move(self, x, y, held=False):

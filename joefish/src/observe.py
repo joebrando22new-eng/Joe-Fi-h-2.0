@@ -52,7 +52,7 @@ class Observer:
         return out
 
     def _cannon_for(self, x, y, now):
-        best, dist = None, 95.0
+        best, dist = None, 65.0
         for cid, (cx, cy, _) in self.cannons.items():
             d = math.hypot(cx - x, cy - y)
             if d < dist:
@@ -62,7 +62,7 @@ class Observer:
             self.cannons[best] = (cx, cy, now)
             self.active[best] = now
             return best
-        if y > self.H * 0.75 or y < self.H * 0.25:
+        if y > self.H * 0.75 or y < self.H * 0.25 or x < self.W * 0.15 or x > self.W * 0.85:
             best = self.next_id
             self.next_id += 1
             self.cannons[best] = (x, y, now)
