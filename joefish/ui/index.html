@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>JoeFi$h</title>
+<link rel="stylesheet" href="/ui/style.css"></head><body>
+<aside><h1>Joe<span>Fi$h</span></h1><nav>
+<button data-tab="run" class="on">Run</button><button data-tab="cal">Calibrate</button>
+<button data-tab="tune">Tuning</button><button data-tab="learn">Learning</button>
+<button data-tab="notes">Coach</button></nav><div id="pill" class="idle">idle</div></aside>
+<main>
+<section id="run"><div class="row"><button id="go" class="primary">Start</button>
+<button id="dry">Dry run</button><button id="halt" class="danger">Stop</button>
+<button id="runAttempts" class="primary">Run attempts</button>
+<button id="stopAttempts">Stop attempts</button><span id="err"></span></div>
+<div class="tiles"><div><label>balance</label><b id="balance">—</b></div>
+<div><label>wager</label><b id="wager">1</b></div><div><label>shots/min</label><b id="spm">0</b></div>
+<div><label>return</label><b id="rtp">—</b></div></div>
+<img id="feed" alt="preview"><div id="acc"></div><p id="note"></p><pre id="log"></pre></section>
+<section id="cal" hidden><p class="hint">Capture, drag a box, pick a role, save.</p>
+<div class="row"><button id="cap">Capture</button><select id="role">
+<option value="table">table</option><option value="balance">balance</option>
+<option value="wager">wager</option><option value="cannon">cannon</option></select>
+<button id="saveCal" class="primary">Save</button><button id="clearCal">Clear</button>
+<button id="impOverlay">Import overlay</button><input id="lang" value="eng" style="width:70px">
+<button id="runCost">Measure cost</button></div>
+<div class="wrap"><canvas id="cv"></canvas></div><pre id="impWarn"></pre>
+<table><tbody id="impRows"></tbody></table>
+<div class="row"><input id="impLadder" placeholder="ladder"><input id="impAmmo" placeholder="ammo">
+<input id="impRefill" placeholder="refill"></div>
+<button id="applyOverlay">Apply to profile</button><pre id="calOut"></pre></section>
+<section id="tune" hidden><div class="grid" id="tuneGrid"></div>
+<button id="saveTune" class="primary">Save</button></section>
+<section id="learn" hidden><p id="learnMeta" class="hint"></p>
+<table><thead><tr><th>class</th><th>n</th><th>conversion</th></tr></thead>
+<tbody id="learnRows"></tbody></table><h3>Habits</h3>
+<table><thead><tr><th>habit</th><th>value</th><th>source</th><th>support</th></tr></thead>
+<tbody id="habitRows"></tbody></table><h3>Board</h3>
+<table><thead><tr><th>table</th><th>shots</th><th>return</th><th>model</th><th>z</th><th>verdict</th></tr></thead>
+<tbody id="returnBoard"></tbody></table></section>
+<section id="notes" hidden><div id="noteList"></div></section></main>
+<script src="/ui/app.js"></script></body></html>

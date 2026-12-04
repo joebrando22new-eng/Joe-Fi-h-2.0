@@ -1,0 +1,7 @@
+meta: {title: Ocean King 3, source: "tier bands", confidence: published-range}
+rows:
+  - {name: small_fish, value: 4,   shots_est: 1,  tier: 1}
+  - {name: mid_fish,   value: 15,  shots_est: 4,  tier: 3}
+  - {name: large_fish, value: 55,  shots_est: 10, tier: 4}
+  - {name: shark,      value: 100, shots_est: 17, tier: 5}
+  - {name: golden_dragon, value: 350, shots_est: 26, tier: 6}

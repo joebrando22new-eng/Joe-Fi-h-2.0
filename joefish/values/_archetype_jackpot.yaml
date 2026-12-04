@@ -1,0 +1,7 @@
+meta: {title: jackpot_marker, source: "jackpot convention", confidence: inferred}
+rows:
+  - {name: small_fish,   value: 2,   shots_est: 1,  tier: 1}
+  - {name: mid_fish,     value: 10,  shots_est: 3,  tier: 3}
+  - {name: big_fish,     value: 40,  shots_est: 8,  tier: 4}
+  - {name: bonus_symbol, aliases: [coin, pearl], value: 120, shots_est: 12, tier: 5}
+  - {name: jackpot_symbol, aliases: [toad, wheel], value: 300, shots_est: 22, tier: 6}

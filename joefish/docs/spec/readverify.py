@@ -1,0 +1,104 @@
+"""Anchor-confirm balance reader. Confirms or refuses; never originates."""
+from dataclasses import dataclass
+from pathlib import Path
+import cv2, numpy as np
+import prep
+
+SUFFIX = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+MARGIN_MIN = 0.10
+
+@dataclass
+class Read:
+    confirmed: bool
+    value: float
+    reason: str
+
+def _templates():
+    out = {}
+    for p in Path("./digits").glob("*.png"):
+        if p.stem.isdigit():
+            out[p.stem] = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2GRAY)
+    return out
+
+def _match(glyph, tmpl):
+    if not tmpl or glyph.size == 0:
+        return None, 0.0
+    g = cv2.resize(glyph, (20, 28))
+    best, label = -1.0, None
+    for k, t in tmpl.items():
+        r = cv2.matchTemplate(g, cv2.resize(t, (20, 28)), cv2.TM_CCOEFF_NORMED).max()
+        if r > best:
+            best, label = r, k
+    return label, best
+
+def parse(glyphs):
+    mult, g = 1.0, list(glyphs)
+    if g and g[-1] in SUFFIX:
+        mult, g = SUFFIX[g.pop()], g
+    s = "".join(g)
+    if not s or len(s) > 12:
+        return None
+    try:
+        return float(s) * mult
+    except ValueError:
+        return None
+
+class Verifier:
+    """Two decoders, causally independent: offset crop + adaptive vs plain + Otsu."""
+
+    def __init__(self, ladder):
+        self.tmpl = _templates()
+        self.ladder = ladder
+
+    def read(self, frame, box, anchor, last_accepted, last_stake):
+        x, y, w, h = box
+        crop = frame[max(0, y - 4):y + h + 4, max(0, x - 4):x + w + 4]
+        if crop.size == 0:
+            return Read(False, 0.0, "no box")
+
+        a = prep.prepare(crop)
+        b = prep.prepare(crop[2:, 2:] if crop.shape[0] > 4 else crop)
+        if a is None or b is None:
+            return Read(False, 0.0, "empty crop")
+
+        spans = prep.segments(a["joined"])
+        if not 3 <= len(spans) <= 9:
+            return Read(False, 0.0, f"segments {len(spans)}")
+        if prep.height_variance(a["joined"], spans) > 0.35:
+            return Read(False, 0.0, "height variance")
+
+        digits = []
+        for sx, sw in spans:
+            ys = np.where((a["joined"][:, sx:sx + sw] > 0).any(axis=1))[0]
+            if not len(ys):
+                return Read(False, 0.0, "empty span")
+            top, bot = int(ys[0]), int(ys[-1])
+            ga = a["joined"][top:bot + 1, sx:sx + sw]
+            gb = b["adaptive"][max(0, top - 2):bot + 1, max(0, sx - 2):sx + sw]
+            da, ma = _match(ga, self.tmpl)
+            db, mb = _match(gb, self.tmpl)
+            if da is None or db is None or ma < MARGIN_MIN or mb < MARGIN_MIN:
+                return Read(False, 0.0, "low margin")
+            if da != db:
+                return Read(False, 0.0, f"disagree {da}/{db}")
+            if not prep.topology_ok(da, a["joined"], sx, sw, top, bot):
+                return Read(False, 0.0, "topology")
+            digits.append(da)
+
+        value = parse(digits)
+        if value is None:
+            return Read(False, 0.0, "parse")
+        if value < 0:
+            return Read(False, 0.0, "negative")
+        if last_accepted and value > last_accepted and \
+           abs(value - last_accepted) / last_accepted > 0.25:
+            return Read(False, 0.0, "jump")
+
+        if abs(value - anchor) <= 0.01:
+            return Read(True, value, "anchor")
+        delta = value - last_accepted
+        if abs(delta + last_stake) <= 0.01:
+            return Read(True, value, "delta")
+        if 0 < delta <= last_accepted * 0.25:
+            return Read(True, value, "payout")
+        return Read(False, 0.0, f"unconfirmed {delta:+.2f}")

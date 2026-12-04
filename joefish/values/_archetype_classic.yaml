@@ -1,0 +1,10 @@
+meta: {title: classic_school, source: "published tier ranges", confidence: published-range}
+rows:
+  - {name: clownfish,  aliases: [anemone], value: 3,   shots_est: 1,  tier: 1}
+  - {name: angelfish,  aliases: [butterfly], value: 6, shots_est: 2,  tier: 2}
+  - {name: pufferfish, aliases: [fugu], value: 12,     shots_est: 4,  tier: 3}
+  - {name: lionfish,   aliases: [surgeon], value: 20,  shots_est: 6,  tier: 3}
+  - {name: tuna,       aliases: [marlin], value: 35,   shots_est: 9,  tier: 4}
+  - {name: turtle,     aliases: [lobster], value: 60,  shots_est: 13, tier: 4}
+  - {name: shark,      aliases: [sawfish], value: 100, shots_est: 18, tier: 5}
+  - {name: golden_dragon, aliases: [dragon], value: 300, shots_est: 26, tier: 6}

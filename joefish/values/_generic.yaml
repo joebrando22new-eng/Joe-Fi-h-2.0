@@ -1,0 +1,9 @@
+meta: {title: generic, source: "tier convention", confidence: inferred}
+rows:
+  - {name: tiny_fish,    value: 2,   shots_est: 1,  tier: 1}
+  - {name: small_fish,   value: 5,   shots_est: 2,  tier: 2}
+  - {name: mid_fish,     value: 12,  shots_est: 4,  tier: 3}
+  - {name: large_fish,   value: 30,  shots_est: 8,  tier: 4}
+  - {name: elite_fish,   value: 80,  shots_est: 14, tier: 5}
+  - {name: boss,         value: 200, shots_est: 22, tier: 6}
+  - {name: jackpot_mark, value: 500, shots_est: 30, tier: 7}

@@ -1,0 +1,26 @@
+"""Abstract pixel capture and synthetic input adapter interface."""
+from dataclasses import dataclass
+import numpy as np
+
+
+@dataclass
+class Frame:
+    image: np.ndarray | None
+    ts: float
+    dpr: float = 1.0
+
+
+class Adapter:
+    name = "base"
+
+    async def open(self, spec): ...
+    async def close(self): ...
+    async def frame(self, after=0.0, timeout=0.25): ...
+    async def move(self, x, y, held=False): ...
+    async def press(self, x, y): ...
+    async def release(self, x, y): ...
+    async def tap(self, key): ...
+    async def click(self, x, y): ...
+    def bounds(self): return (0, 0, 0, 0)
+    def focused(self): return True
+    async def screenshot(self): return b""

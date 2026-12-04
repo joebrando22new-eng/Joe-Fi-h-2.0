@@ -1,0 +1,13 @@
+playwright
+opencv-python
+numpy
+pytesseract
+fastapi
+uvicorn
+pyyaml
+httpx
+mss
+pynput
+pydirectinput; sys_platform == "win32"
+pygetwindow
+pywin32; sys_platform == "win32"

@@ -1,0 +1,18 @@
+meta:
+  title: Golden Toad
+  source: "on-field printed values primary; joker123 write-up fallback"
+  confidence: exact
+rows:
+  - {name: small_fish,        value: 2,   shots_est: 1,  tier: 1}
+  - {name: blue_fish,         value: 10,  shots_est: 2,  tier: 2}
+  - {name: puffer_bubble,     aliases: [puffer, bubble], value: 20, shots_est: 3, tier: 3}
+  - {name: turtle,            value: 30,  shots_est: 5,  tier: 3}
+  - {name: octopus,           value: 40,  shots_est: 7,  tier: 4}
+  - {name: golden_hammerhead, aliases: [hammerhead], value: 40, shots_est: 7, tier: 4}
+  - {name: vortex_fish,       value: 100, shots_est: 12, tier: 5}
+  - {name: giant_point_fish,  aliases: [giant_point], value: 100, shots_est: 12, tier: 5}
+  - {name: golden_koi,        aliases: [koi, golden_fish], value: 80, shots_est: 10, tier: 5}
+  - {name: golden_manta,      aliases: [manta, ray], value: 100, shots_est: 14, tier: 5}
+  - {name: silver_dragon,     value: 150, shots_est: 18, tier: 6}
+  - {name: golden_dragon,     aliases: [dragon], value: 200, shots_est: 20, tier: 6}
+  - {name: toad_statue,       aliases: [toad, jackpot_ring], value: 300, shots_est: 22, tier: 7}

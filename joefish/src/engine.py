@@ -1,0 +1,452 @@
+"""Main real-time pixel-only agent loop coordinating vision, learning, habits, budget, and control."""
+import asyncio
+import base64
+import queue
+import random
+import threading
+import time
+from pathlib import Path
+import cv2
+import yaml
+
+from adapters import make
+from aim import Aimer
+from brain import Brain
+from budget import Budget
+from coach import Coach
+from controls import Controls
+import costcal
+from detect import Detector
+from fields import HudReader
+from habits import HabitBook
+from learn import Model, features
+from ledger import Ledger
+from observe import Observer
+import onfield
+from paths import configure_tesseract, data_dir
+from policy import TargetPolicy
+from profiler import Profiler
+from profiles import load as load_profile
+from tremor import Tremor
+
+BASE_DIR = data_dir()
+
+
+class Engine:
+    def __init__(self, base_dir=None, adapter_factory=None):
+        configure_tesseract()
+        self.base_dir = Path(base_dir) if base_dir else data_dir()
+        self._make_adapter = adapter_factory or make
+        self.frames, self.events = queue.Queue(maxsize=2), queue.Queue()
+        self.status = {
+            "state": "idle",
+            "dry": False,
+            "elapsed": 0,
+            "balance": None,
+            "wager": 1,
+            "shots": 0,
+            "spm": 0,
+            "accuracy": {},
+            "rtp": 0,
+            "z": 0,
+            "note": "",
+            "error": "",
+            "jackpot": None,
+            "others": 0,
+        }
+        self.thread = self.loop = None
+        self.stop_evt = threading.Event()
+        self.paused = False
+        self.dry = False
+        self.hit_target = False
+        self.attempt = 0
+        self.adapter = None
+        self.observer = None
+        self.model = None
+        self.book = None
+        self.profiler = None
+        self._ctl = None
+        self._hud = None
+        self._budget = None
+        self._calibrating = False
+        self._pub = 0.0
+
+    def log(self, m):
+        self.events.put(f"{time.strftime('%H:%M:%S')}  {m}")
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def stop(self):
+        self.stop_evt.set()
+
+    def panic(self):
+        """Hard Rule #6: Release the mouse BEFORE stopping anything else."""
+        ctl, loop = self._ctl, self.loop
+        if ctl is not None and loop is not None and loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(ctl.fire_off(), loop)
+                fut.result(timeout=0.5)
+            except Exception:
+                pass
+        self.stop_evt.set()
+
+    def start(self, dry_run=False, adapter="browser", spec=None, slug=None, attempt=0):
+        if self.running():
+            return
+        self.dry = dry_run
+        self.adapter_kind = adapter
+        self.spec = dict(spec or {})
+        self.slug = slug or "golden_toad"
+        self.attempt = attempt
+        self.hit_target = False
+        self.stop_evt.clear()
+        self.paused = False
+        self.status.update(state="starting", dry=dry_run, error="")
+        self.thread = threading.Thread(target=self._boot, daemon=True)
+        self.thread.start()
+
+    def _boot(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._loop())
+        except Exception as e:
+            self.status.update(state="error", error=str(e))
+        finally:
+            self.loop.close()
+            self.loop = None
+            self.thread = None
+            if self.status["state"] != "error":
+                self.status["state"] = "idle"
+
+    def capture(self, timeout=25):
+        if not self.running() or not self.loop:
+            return None
+        try:
+            return asyncio.run_coroutine_threadsafe(self._shot(), self.loop).result(timeout)
+        except Exception:
+            return None
+
+    async def _shot(self):
+        img = await self.adapter.screenshot()
+        return {"image": base64.b64encode(img).decode(), "rect": self.adapter.bounds()}
+
+    def measure_cost(self, cannon, samples=4, timeout=60):
+        """Run cost calibration on the engine's event loop and apply immediately to budget."""
+        if not self.running() or not self.loop or not self._ctl or not self._hud:
+            return None
+        self._calibrating = True
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                costcal.measure(self.adapter, self._ctl, self._hud, cannon, samples=samples),
+                self.loop,
+            )
+            costs = fut.result(timeout)
+            if costs and self._budget is not None:
+                self._budget.set_costs(costs)
+                self.log(f"costcal measured: {costs}")
+            return costs
+        finally:
+            self._calibrating = False
+
+    def _publish(self, frame):
+        now = time.monotonic()
+        if now - self._pub < 0.1:
+            return
+        self._pub = now
+        s = cv2.resize(frame, (480, int(480 * frame.shape[0] / frame.shape[1])))
+        ok, buf = cv2.imencode(".jpg", s, [cv2.IMWRITE_JPEG_QUALITY, 62])
+        if ok:
+            if self.frames.full():
+                try:
+                    self.frames.get_nowait()
+                except queue.Empty:
+                    pass
+            self.frames.put(buf.tobytes())
+
+    async def _loop(self):
+        prof = load_profile(self.base_dir / "profiles" / f"{self.slug}.yaml")
+        with open(self.base_dir / "config.yaml", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        W, H = prof["rect"][2], prof["rect"][3]
+
+        open_spec = dict(self.spec)
+        open_spec.setdefault("rect", prof["rect"])
+        open_spec.setdefault("profile_dir", cfg.get("profile_dir", "./chrome-profile"))
+        open_spec.setdefault("viewport", cfg.get("viewport", [1366, 768]))
+        open_spec.setdefault("fps", cfg.get("fps", 30))
+
+        a = self.adapter = self._make_adapter(self.adapter_kind)
+        await a.open(open_spec)
+
+        values = {
+            k: (float(v["value"]), int(v["shots_est"]), v.get("provenance", "exact"))
+            for k, v in prof["values"].items()
+        }
+        cannon = tuple(prof["cannon_anchor"])
+        tremor = Tremor(cfg["tremor"]["sigma_px"], cfg["tremor"]["saccade_p"])
+        ctl = self._ctl = Controls(a, cfg, tremor)
+        brain = Brain(cfg, notes=str(self.base_dir / "notes.jsonl"))
+        budget = self._budget = Budget(cfg, cfg["start_balance"], prof)
+        policy = TargetPolicy(cfg, budget)
+        self.book = HabitBook(str(self.base_dir / "habits" / f"{self.slug}.json"))
+        self.model = Model(str(self.base_dir / "models" / self.slug))
+        self.observer = Observer(
+            cannon, W, H, foreign_cannons=prof.get("foreign_cannons")
+        )
+        self.profiler = Profiler(W, H)
+        det = Detector(prof, values, cannon)
+        ledger = Ledger(
+            prof["signature"],
+            prof.get("modeled_rtp", 0.95),
+            values,
+            self.attempt,
+            path=str(self.base_dir / "returns.jsonl"),
+        )
+        aim = Aimer(
+            cfg, values, self.model, self.observer, budget.wager, cannon, W, H, self.book
+        )
+        hud = self._hud = HudReader(
+            prof, values, ladder=budget.ladder_values(), foreign=prof.get("hud_foreign")
+        )
+        coach = Coach(cfg, values, path=str(self.base_dir / "notes.jsonl"))
+        params = {
+            "allow": list(values),
+            "priority": {},
+            "jackpot_boost": {},
+            "hysteresis": cfg["hysteresis"],
+            "still_px": cfg["still_px"],
+            "reaction_ms": cfg["reaction_ms"],
+        }
+        self.status.update(state="running", wager=budget.level, dry=self.dry)
+        self.log("started" + (" (dry)" if self.dry else ""))
+
+        started = time.monotonic()
+        last_tick = last_brain = last_sample = last_copy = last_env = 0.0
+        samples, task, env_task = [], None, None
+        foreign_wagers = {}
+        start_bal = cfg["start_balance"]
+        jp_baseline = None
+
+        async def strategise(frame, now):
+            state = await asyncio.to_thread(hud.update, frame, now)
+            bal = state.get("balance")
+            if bal is not None:
+                self.status["balance"] = bal
+                policy.note(bal)
+                if policy.halt(bal):
+                    self.hit_target = True
+                    self.log(f"target hit {bal}")
+                    self.stop_evt.set()
+                    return
+
+            d = {}
+            if brain.configured():
+                _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+                try:
+                    d = await asyncio.wait_for(
+                        brain.decide(
+                            base64.b64encode(buf).decode(),
+                            {**state, "level": budget.level, "elapsed_s": int(now - started)},
+                            {k: list(v[:2]) for k, v in values.items()},
+                        ),
+                        14,
+                    )
+                except Exception as e:
+                    self.log(f"brain: {e}")
+
+            if d.get("halt"):
+                await ctl.fire_off()
+                return
+            if d.get("allow"):
+                params["allow"] = [c for c in d["allow"] if c in values] or list(values)
+            if d.get("priority"):
+                params["priority"] = d["priority"]
+            if d.get("note"):
+                self.status["note"] = d["note"]
+
+            prev_level = budget.level
+            want = budget.resize(policy.choose_level(bal), bal)
+            if want != prev_level and not self.dry:
+                key = cfg["wager_up_key"] if want > prev_level else cfg["wager_down_key"]
+                for _ in range(abs(want - prev_level)):
+                    await ctl.tap(key)
+                    await asyncio.sleep(0.09)
+            self.status["wager"] = budget.level
+
+        async def scan_env(frame, now):
+            nonlocal jp_baseline
+            fh = await asyncio.to_thread(hud.update_foreign, frame, now)
+            for seat, info in fh.items():
+                if info.get("wager") is not None:
+                    foreign_wagers[seat] = info["wager"]
+            jp = await asyncio.to_thread(onfield.read_jackpot, frame, prof.get("jackpot_rect"))
+            if jp:
+                self.status["jackpot"] = jp["max"]
+                if jp_baseline is None:
+                    jp_baseline = jp["max"]
+                ratio = jp["max"] / max(jp_baseline, 1.0)
+                if ratio >= cfg["jackpot"]["chase_ratio"]:
+                    params["jackpot_boost"] = {
+                        "toad_statue": 1.6,
+                        "golden_dragon": 1.35,
+                        "silver_dragon": 1.2,
+                    }
+                else:
+                    params["jackpot_boost"] = {}
+            banner = await asyncio.to_thread(
+                onfield.detect_wave_banner, frame, prof.get("banner_rect")
+            )
+            if banner:
+                self.status["note"] = "wave banner detected: pre-positioning"
+                if not self.dry:
+                    await ctl.aim(W * 0.5, H * 0.45, params.get("still_px"))
+
+        try:
+            while not self.stop_evt.is_set():
+                now = time.monotonic()
+                if self.paused or self._calibrating:
+                    if not self._calibrating:
+                        await ctl.fire_off()
+                    await asyncio.sleep(0.10)
+                    continue
+                if not a.focused():
+                    await ctl.fire_off()
+                    await asyncio.sleep(0.2)
+                    continue
+
+                fr = await a.frame(after=last_tick)
+                if fr.image is None or (fr.ts > 0 and now - fr.ts > cfg["stale_ms"] / 1000):
+                    await ctl.fire_off()
+                    await asyncio.sleep(0.05)
+                    continue
+                last_tick = fr.ts
+                frame = fr.image
+
+                tracks = det.track(frame, now)
+                if tracks:
+                    await asyncio.to_thread(
+                        onfield.attach, frame, tracks, prof.get("value_radius", 60)
+                    )
+                shot_events = self.observer.update(frame, tracks, now)
+                for cid, _, _, nearest, radial, seat in shot_events:
+                    w_val = foreign_wagers.get(seat) if seat else None
+                    c_cnt = self.observer.contested(nearest.id) if nearest else 0.0
+                    self.profiler.on_shot(cid, now, nearest, c_cnt, radial, wager=w_val)
+
+                ledger.resolve(
+                    {t.id for t in tracks},
+                    (W, H),
+                    self.model,
+                    self.observer,
+                    now,
+                    profiler=self.profiler,
+                )
+                self._publish(frame)
+
+                if now - last_env > 1.5 and (env_task is None or env_task.done()):
+                    last_env = now
+                    env_task = asyncio.create_task(scan_env(frame.copy(), now))
+
+                if now - last_brain > 1.0 and (task is None or task.done()):
+                    last_brain = now
+                    task = asyncio.create_task(strategise(frame.copy(), now))
+
+                if now - last_copy > 20:
+                    last_copy = now
+                    self._copy_habits(now, tracks)
+                    self.book.window(ledger.rtp())
+                    self.book.save()
+                    self.model.save()
+
+                if now - last_sample > 1.0:
+                    last_sample = now
+                    samples = (
+                        samples + [(now - started, cv2.resize(frame, (320, 180)))]
+                    )[-8:]
+                    if coach.due(now):
+                        bal_now = self.status["balance"]
+                        bal_delta = (bal_now - start_bal) if bal_now is not None else 0.0
+                        params = await coach.review(
+                            samples,
+                            {"shots": ledger.n, "balance_delta": bal_delta, "rtp": ledger.rtp()},
+                            params,
+                        )
+
+                pick = aim.choose(tracks, params, now)
+                if pick and not aim.hold(pick[3]):
+                    if not self.dry:
+                        await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                        await ctl.fire_on()
+                    ledger.shot(
+                        pick[2],
+                        budget.wager(),
+                        features(
+                            pick[2],
+                            W,
+                            H,
+                            cannon,
+                            self.observer.contested(pick[2].id),
+                            budget.wager(),
+                            self.model.rate(pick[2].cls),
+                            now,
+                        ),
+                    )
+                if pick and aim.should_abandon(now):
+                    aim.current = None
+                if not pick or self.dry:
+                    await ctl.fire_off()
+
+                el = max(now - started, 1e-6)
+                self.status.update(
+                    shots=int(ledger.n),
+                    elapsed=int(el),
+                    spm=int(ledger.n / el * 60),
+                    dry=self.dry,
+                    accuracy={c: round(ledger.accuracy(c), 2) for c in values},
+                    rtp=round(ledger.rtp(), 4),
+                    z=round(ledger.z(), 2),
+                    others=self.observer.others(),
+                )
+                await ctl.pace(self.book, random)
+        finally:
+            if task and not task.done():
+                task.cancel()
+            if env_task and not env_task.done():
+                env_task.cancel()
+            await ctl.fire_off()
+            if not self.dry or self.attempt > 0:
+                ledger.dump()
+            self.model.save()
+            self.book.save()
+            await a.close()
+            self.log("stopped")
+
+    def _copy_habits(self, now, tracks):
+        incoming = {}
+        for row in self.profiler.leaderboard():
+            if row["rep"] <= 0 or self.observer.is_ours(row["id"]):
+                continue
+            h = self.profiler.habits(row["id"])
+            if not h:
+                continue
+            weight = row["shots"] * row["rep"]
+            for k, v in h.items():
+                if k == "class_mix":
+                    prev_mix, prev_w = incoming.get(k, ({}, 0.0))
+                    for c, s in v.items():
+                        prev_mix[c] = prev_mix.get(c, 0.0) + s * weight
+                    incoming[k] = (prev_mix, prev_w + weight)
+                else:
+                    prev_sum, prev_w = incoming.get(k, (0.0, 0.0))
+                    incoming[k] = (prev_sum + v * weight, prev_w + weight)
+        adopted = {}
+        for k, (val, mass) in incoming.items():
+            if mass <= 0:
+                continue
+            if k == "class_mix":
+                adopted[k] = ({c: s / mass for c, s in val.items()}, mass)
+            else:
+                adopted[k] = (val / mass, mass)
+        self.book.adopt(adopted)

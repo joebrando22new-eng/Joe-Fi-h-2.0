@@ -1,0 +1,337 @@
+"""FastAPI control panel backend for JoeFi$h."""
+import base64
+import json
+import queue
+import time
+from pathlib import Path
+import cv2
+import numpy as np
+import yaml
+from fastapi import Body, FastAPI
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from adapters.adb import AdbAdapter
+from adapters.window import WindowAdapter
+from attempts import AttemptRunner
+import discover
+from engine import Engine
+from hotkeys import install
+import overlay_import
+from paths import bundle_dir, configure_tesseract, data_dir
+import profiles
+from returns import board as return_board
+
+configure_tesseract()
+BASE_DIR = data_dir()
+UI = bundle_dir() / "ui"
+
+app = FastAPI()
+eng = Engine(base_dir=BASE_DIR)
+app.mount("/ui", StaticFiles(directory=str(UI)), name="ui")
+DISCOVERY, RUNNER = {}, None
+
+
+def load(p):
+    with open(BASE_DIR / p, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def save(p, d):
+    with open(BASE_DIR / p, "w", encoding="utf-8") as f:
+        yaml.safe_dump(d, f, sort_keys=False)
+
+
+def decode(b64):
+    return cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
+
+
+@app.on_event("startup")
+def boot():
+    install(eng)
+
+
+@app.get("/")
+def index():
+    return FileResponse(str(UI / "index.html"))
+
+
+@app.get("/api/config")
+def get_cfg():
+    return load("config.yaml")
+
+
+@app.put("/api/config")
+def put_cfg(patch: dict = Body(...)):
+    cfg = load("config.yaml")
+    for k, v in patch.items():
+        if k in cfg:
+            if isinstance(cfg[k], dict) and isinstance(v, dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    save("config.yaml", cfg)
+    return {"ok": True}
+
+
+@app.get("/api/profile/{slug}")
+def get_profile(slug: str):
+    return load(f"profiles/{slug}.yaml")
+
+
+@app.put("/api/profile/{slug}")
+def put_profile(slug: str, patch: dict = Body(...)):
+    p = f"profiles/{slug}.yaml"
+    prof = load(p)
+    for k, v in patch.items():
+        if v is not None:
+            prof[k] = v
+    save(p, prof)
+    return {"ok": True}
+
+
+@app.get("/api/profiles")
+def profile_list():
+    return profiles.listing()
+
+
+@app.get("/api/windows")
+def list_windows():
+    return WindowAdapter.list_windows()
+
+
+@app.get("/api/devices")
+def list_devices():
+    try:
+        return AdbAdapter.devices()
+    except Exception:
+        return []
+
+
+@app.post("/api/capture")
+def capture():
+    s = eng.capture()
+    return s or {"error": "start the engine first"}
+
+
+@app.post("/api/discover")
+def do_discover():
+    if not eng.running():
+        return {"error": "start the engine first"}
+    frames = []
+    for _ in range(24):
+        s = eng.capture()
+        if s:
+            frames.append(decode(s["image"]))
+        time.sleep(0.07)
+    if not frames:
+        return {"error": "no frames"}
+    f0 = frames[len(frames) // 2]
+    cannon = discover.cannon(f0, frames)
+    cl = discover.clusters(frames)
+    DISCOVERY.update(
+        {
+            "clusters": cl,
+            "cannon": cannon,
+            "speed": discover.bullet_speed(frames, cannon, 15),
+        }
+    )
+    return {
+        "cannon": cannon,
+        "speed": DISCOVERY["speed"],
+        "readouts": discover.readouts(f0),
+        "clusters": [
+            {
+                **{k: v for k, v in c.items() if k != "thumb"},
+                "thumb": base64.b64encode(cv2.imencode(".jpg", c["thumb"])[1]).decode(),
+            }
+            for c in cl
+        ],
+    }
+
+
+@app.post("/api/cluster/split")
+def csplit(body: dict = Body(...)):
+    for i, c in enumerate(DISCOVERY.get("clusters", [])):
+        if c["id"] == body["id"]:
+            kids = discover.split(c)
+            if kids:
+                DISCOVERY["clusters"][i : i + 1] = kids
+            return {"ok": bool(kids)}
+    return {"ok": False}
+
+
+@app.post("/api/cluster/merge")
+def cmerge(body: dict = Body(...)):
+    a = next((c for c in DISCOVERY.get("clusters", []) if c["id"] == body["a"]), None)
+    b = next((c for c in DISCOVERY.get("clusters", []) if c["id"] == body["b"]), None)
+    if not a or not b:
+        return {"ok": False}
+    DISCOVERY["clusters"] = [
+        c for c in DISCOVERY["clusters"] if c["id"] not in (body["a"], body["b"])
+    ]
+    DISCOVERY["clusters"].append(discover.merge(a, b))
+    return {"ok": True}
+
+
+@app.post("/api/cluster/drop")
+def cdrop(body: dict = Body(...)):
+    DISCOVERY["clusters"] = [
+        c for c in DISCOVERY.get("clusters", []) if c["id"] != body["id"]
+    ]
+    return {"ok": True}
+
+
+@app.post("/api/overlay")
+def overlay(lang: str = "eng"):
+    s = eng.capture()
+    return (
+        overlay_import.parse_overlay(decode(s["image"]), lang)
+        if s
+        else {"error": "no capture"}
+    )
+
+
+@app.post("/api/profile/{slug}/apply")
+def apply_overlay(slug: str, body: dict = Body(...)):
+    p = f"profiles/{slug}.yaml"
+    prof = load(p)
+    if body.get("rows"):
+        prof["values"] = {
+            r["name"]: {
+                "value": r["value"],
+                "shots_est": r["shots_est"],
+                "provenance": "measured",
+            }
+            for r in body["rows"]
+        }
+    for k in ("ladder", "ammo", "refill_cost", "modeled_rtp"):
+        if body.get(k):
+            prof[{"ladder": "wager_ladder", "ammo": "max_ammo"}.get(k, k)] = body[k]
+    save(p, prof)
+    return {"ok": True}
+
+
+@app.post("/api/costcal/{slug}")
+def run_costcal(slug: str):
+    if not eng.running():
+        return {"error": "start the engine first"}
+    prof = load(f"profiles/{slug}.yaml")
+    costs = eng.measure_cost(tuple(prof["cannon_anchor"]))
+    if not costs:
+        return {"error": "cost calibration produced no deltas", "costs": {}}
+    prof["cost_per_level"] = costs
+    prof["cost_provenance"] = "measured"
+    save(f"profiles/{slug}.yaml", prof)
+    return {"costs": costs, "provenance": "measured"}
+
+
+@app.post("/api/start")
+def start(body: dict = Body(...)):
+    if eng.running():
+        return {"ok": False, "error": "already running"}
+    eng.start(bool(body.get("dry")), body["adapter"], body["spec"], body["slug"])
+    return {"ok": True}
+
+
+@app.post("/api/stop")
+def stop():
+    eng.stop()
+    return {"ok": True}
+
+
+@app.get("/api/status")
+def status():
+    out = dict(eng.status)
+    out["running"] = eng.running()
+    out["paused"] = eng.paused
+    logs = []
+    while not eng.events.empty():
+        logs.append(eng.events.get_nowait())
+    if logs:
+        out["log"] = logs
+    return out
+
+
+@app.get("/api/stream")
+def stream():
+    def gen():
+        while True:
+            try:
+                buf = eng.frames.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            yield (
+                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + str(len(buf)).encode()
+                + b"\r\n\r\n"
+                + buf
+                + b"\r\n"
+            )
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.get("/api/returns")
+def returns():
+    return return_board(str(BASE_DIR / "returns.jsonl"))
+
+
+@app.get("/api/notes")
+def notes():
+    try:
+        with open(BASE_DIR / "notes.jsonl", encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()][-40:]
+    except FileNotFoundError:
+        rows = []
+    return list(reversed(rows))
+
+
+@app.get("/api/learn")
+def learn_state():
+    if not eng.model:
+        return {"read": [], "n": 0, "hits": 0, "others": 0, "hold_q": 0}
+    return {
+        "read": eng.model.read(),
+        "n": eng.model.n,
+        "hits": eng.model.hits,
+        "others": eng.observer.others() if eng.observer else 0,
+        "hold_q": round(eng.model.hold_q, 3),
+    }
+
+
+@app.get("/api/habits")
+def habits_state():
+    if not eng.book:
+        return {"habits": [], "board": []}
+    return {
+        "habits": eng.book.table(),
+        "board": eng.profiler.leaderboard()[:8] if eng.profiler else [],
+    }
+
+
+@app.post("/api/attempts/start")
+def attempts_start(body: dict = Body(...)):
+    global RUNNER
+    if RUNNER and RUNNER.running():
+        return {"ok": False, "error": "busy"}
+    RUNNER = AttemptRunner(eng, load("config.yaml"), on_event=eng.log)
+    RUNNER.start(body["adapter"], body["spec"], body["slug"])
+    return {"ok": True}
+
+
+@app.post("/api/attempts/stop")
+def attempts_stop():
+    if RUNNER:
+        RUNNER.stop()
+    return {"ok": True}
+
+
+@app.get("/api/attempts")
+def attempts_state():
+    return {
+        "running": bool(RUNNER and RUNNER.running()),
+        "attempt": RUNNER.attempt if RUNNER else 0,
+        "spent": RUNNER.spent if RUNNER else 0,
+        "hit": RUNNER.hit if RUNNER else False,
+    }
