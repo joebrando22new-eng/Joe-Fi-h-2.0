@@ -11,6 +11,7 @@ class Ledger:
         self.wagered = self.returned = self.n = self.r_sum = self.r_sq = 0.0
         self.by_class, self.pending = {}, {}
         self.refusals = []
+        self.shots_log = []
 
     def refuse(self, stage, reason, now=None):
         msg = str(reason or "").strip()
@@ -25,10 +26,26 @@ class Ledger:
         )
         return self.refusals[-1]
 
-    def shot(self, track, wager, x):
+    def shot(
+        self,
+        track,
+        wager,
+        x,
+        contention_s=0.0,
+        distance_px=0.0,
+        gun=0.0,
+        payout=0.0,
+        now=None,
+    ):
         track.shots += 1
         self.n += 1
         self.wagered += wager
+        pay = float(
+            payout
+            if payout
+            else (getattr(track, "field_value", 0) or self.values.get(track.cls, (0.0,))[0])
+        )
+        gun_val = float(gun if gun else wager)
         self.pending[track.id] = {
             "cls": track.cls,
             "box": track.box,
@@ -36,6 +53,47 @@ class Ledger:
             "x": x,
             "value": getattr(track, "field_value", 0),
         }
+        row = {
+            "id": int(self.n),
+            "track_id": track.id,
+            "cls": track.cls,
+            "wager": float(wager),
+            "gun": gun_val,
+            "payout": pay,
+            "contention_s": round(float(contention_s), 4),
+            "distance_px": round(float(distance_px), 2),
+            "x": x,
+            "ts": float(time.monotonic() if now is None else now),
+            "outcome": "pending",
+            "return_amount": 0.0,
+        }
+        self.shots_log.append(row)
+        return row
+
+    def on_confirmed_read(self, read, prev_accepted, model=None, now=None):
+        if not getattr(read, "confirmed", False) or prev_accepted is None:
+            return False, "unconfirmed read"
+        delta = float(read.value) - float(prev_accepted)
+        if delta <= 0:
+            return False, "non-positive delta"
+        for row in self.shots_log:
+            if row["outcome"] != "pending":
+                continue
+            expected = row["gun"] * row["payout"]
+            if expected > 0 and abs(delta - expected) <= max(0.01, 0.005 * expected):
+                row["outcome"] = "hit"
+                row["return_amount"] = round(delta, 4)
+                self.pending.pop(row["track_id"], None)
+                rec = self.by_class.setdefault(row["cls"], {"shots": 0, "kills": 0})
+                rec["shots"] += 1
+                rec["kills"] += 1
+                self.returned += delta
+                self.r_sum += row["payout"]
+                self.r_sq += row["payout"] ** 2
+                if model is not None:
+                    model.update(row["x"], row["cls"], 1.0, row["wager"])
+                return True, "resolved"
+        return False, f"no pending shot matching {delta:.2f}"
 
     def resolve(self, live_ids, size, model, observer, now, profiler=None):
         W, H = size

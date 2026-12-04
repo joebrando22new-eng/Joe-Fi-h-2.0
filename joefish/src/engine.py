@@ -503,17 +503,19 @@ class Engine:
                         > 0.5
                     ):
                         last_hud_crop = hud_crop.copy()
+                        prev_acc = self.exam.last_accepted
                         r = self.verifier.read(
                             frame,
                             bal_box,
                             self.exam.anchor,
-                            self.exam.last_accepted,
+                            prev_acc,
                             budget.wager(),
                         )
                         _, r_reason = self.exam.on_read(r, now, budget.ladder[0])
                         if r.confirmed:
                             self.status["balance"] = r.value
                             budget.set_balance(r.value, cfg["goal"]["fraction"])
+                            ledger.on_confirmed_read(r, prev_acc, model=self.model, now=now)
                             policy.note(r.value)
                             if policy.halt(r.value):
                                 self.hit_target = True
@@ -592,19 +594,29 @@ class Engine:
                                             await ctl.aim(pick[0], pick[1], params.get("still_px"))
                                             await ctl.fire_on()
                                         self.duty.fired(now)
+                                        gun_val = budget.wager()
+                                        dist_px = math.hypot(
+                                            pick[2].center[0] - cannon[0],
+                                            pick[2].center[1] - cannon[1],
+                                        )
                                         ledger.shot(
                                             pick[2],
-                                            budget.wager(),
+                                            gun_val,
                                             features(
                                                 pick[2],
                                                 W,
                                                 H,
                                                 cannon,
                                                 0.0,
-                                                budget.wager(),
+                                                gun_val,
                                                 self.model.rate(pick[2].cls),
                                                 now,
                                             ),
+                                            contention_s=lt_ms / 1000.0,
+                                            distance_px=dist_px,
+                                            gun=gun_val,
+                                            payout=aim.value_of(pick[2]),
+                                            now=now,
                                         )
                 if pick and aim.should_abandon(now):
                     aim.current = None
