@@ -15,24 +15,37 @@ from paths import configure_playwright_browsers, install_playwright_chromium
 
 class BrowserAdapter(Adapter):
     name = "browser"
+    vw = 0
+    vh = 0
+    css_w = 0.0
+    css_h = 0.0
 
     async def open(self, spec):
         vp = spec.get("viewport") or [1366, 768]
         self.vw, self.vh = int(vp[0]), int(vp[1])
+        self.css_w, self.css_h = float(self.vw), float(self.vh)
+        headless = bool(spec.get("headless", False))
+        fixed_viewport = bool(spec.get("fixed_viewport", False))
         args = [
             "--disable-blink-features=AutomationControlled",
-            "--window-position=0,0",
         ]
+        if not headless and not fixed_viewport:
+            args.append("--start-maximized")
+        else:
+            args.append("--window-position=0,0")
         if sys.platform == "win32":
             args.extend(["--use-gl=angle", "--use-angle=d3d11"])
 
         browsers_dir = configure_playwright_browsers()
         profile_dir = spec.get("profile_dir", "./chrome-profile")
         launch_kwargs = {
-            "headless": bool(spec.get("headless", False)),
-            "viewport": {"width": self.vw, "height": self.vh},
+            "headless": headless,
             "args": args,
         }
+        if headless or fixed_viewport:
+            launch_kwargs["viewport"] = {"width": self.vw, "height": self.vh}
+        else:
+            launch_kwargs["no_viewport"] = True
         if spec.get("executable_path"):
             launch_kwargs["executable_path"] = spec["executable_path"]
         if spec.get("channel"):
@@ -46,9 +59,12 @@ class BrowserAdapter(Adapter):
             log_fn=spec.get("on_log"),
         )
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
-        await self.page.goto(spec["url"], wait_until="domcontentloaded")
         self.dpr = 1.0
         self.cdp = await self.ctx.new_cdp_session(self.page)
+        if not headless and not fixed_viewport:
+            await self._maximize_window()
+        await self.page.goto(spec["url"], wait_until="domcontentloaded")
+        await self._sync_viewport_metrics()
         self.rect = self._resolve(spec.get("rect"))
         self.img, self.ts = None, 0.0
         self.cdp.on("Page.screencastFrame", self._on_frame)
@@ -56,6 +72,36 @@ class BrowserAdapter(Adapter):
             "Page.startScreencast",
             {"format": "jpeg", "quality": 85, "everyNthFrame": 1},
         )
+
+    async def _maximize_window(self):
+        """Best-effort CDP maximize so saved profile bounds never clip the page."""
+        try:
+            win = await self.cdp.send("Browser.getWindowForTarget")
+            wid = (win or {}).get("windowId")
+            if wid is not None:
+                await self.cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": wid, "bounds": {"windowState": "maximized"}},
+                )
+        except Exception:
+            pass
+
+    async def _sync_viewport_metrics(self):
+        """Read live CSS viewport dimensions via CDP (zero DOM reads)."""
+        try:
+            metrics = await self.cdp.send("Page.getLayoutMetrics")
+            vp = (
+                (metrics or {}).get("cssVisualViewport")
+                or (metrics or {}).get("cssLayoutViewport")
+                or (metrics or {}).get("layoutViewport")
+                or {}
+            )
+            cw = float(vp.get("clientWidth") or 0)
+            ch = float(vp.get("clientHeight") or 0)
+            if cw > 0 and ch > 0:
+                self.css_w, self.css_h = cw, ch
+        except Exception:
+            pass
 
     async def _launch_context(self, profile_dir, launch_kwargs, browsers_dir="", log_fn=None):
         """Launch persistent Chromium context, auto-installing Chromium or falling back to Chrome/Edge."""
@@ -112,11 +158,25 @@ class BrowserAdapter(Adapter):
                 cv2.IMREAD_COLOR,
             )
             if raw is not None and raw.size:
-                if self.vw > 0:
-                    self.dpr = raw.shape[1] / float(self.vw)
-                x, y, w, h = [int(round(v * self.dpr)) for v in self.rect]
-                x = max(0, min(x, raw.shape[1] - 1))
-                y = max(0, min(y, raw.shape[0] - 1))
+                raw_h, raw_w = raw.shape[:2]
+                meta = ev.get("metadata") or {}
+                mw = float(meta.get("deviceWidth") or 0)
+                mh = float(meta.get("deviceHeight") or 0)
+                if mw > 0 and mh > 0:
+                    self.css_w, self.css_h = mw, mh
+                css_w = float(getattr(self, "css_w", self.vw) or self.vw)
+                if css_w > 0:
+                    self.dpr = raw_w / css_w
+                elif self.vw > 0:
+                    self.dpr = raw_w / float(self.vw)
+                sx = (raw_w / float(self.vw)) if self.vw > 0 else self.dpr
+                sy = (raw_h / float(self.vh)) if self.vh > 0 else sx
+                x = int(round(self.rect[0] * sx))
+                y = int(round(self.rect[1] * sy))
+                w = max(1, int(round(self.rect[2] * sx)))
+                h = max(1, int(round(self.rect[3] * sy)))
+                x = max(0, min(x, raw_w - 1))
+                y = max(0, min(y, raw_h - 1))
                 crop = raw[y : y + h, x : x + w]
                 if crop.size:
                     self.img = cv2.resize(
@@ -139,12 +199,18 @@ class BrowserAdapter(Adapter):
 
     async def _mouse(self, kind, x, y, held=False):
         ox, oy = self.rect[0], self.rect[1]
+        lx = float(x) + float(ox)
+        ly = float(y) + float(oy)
+        css_w = float(getattr(self, "css_w", self.vw) or self.vw)
+        css_h = float(getattr(self, "css_h", self.vh) or self.vh)
+        mx = (lx * css_w / float(self.vw)) if self.vw > 0 else lx
+        my = (ly * css_h / float(self.vh)) if self.vh > 0 else ly
         await self.cdp.send(
             "Input.dispatchMouseEvent",
             {
                 "type": kind,
-                "x": x + ox,
-                "y": y + oy,
+                "x": mx,
+                "y": my,
                 "button": "left",
                 "buttons": 1 if (held or kind != "mouseMoved") else 0,
                 "clickCount": 1,
@@ -170,7 +236,19 @@ class BrowserAdapter(Adapter):
         return tuple(self.rect)
 
     async def screenshot(self):
-        return await self.page.screenshot(scale="css")
+        raw_png = await self.page.screenshot(scale="css")
+        vw = int(getattr(self, "vw", 0) or 0)
+        vh = int(getattr(self, "vh", 0) or 0)
+        if not raw_png or vw <= 0 or vh <= 0:
+            return raw_png
+        arr = cv2.imdecode(np.frombuffer(raw_png, np.uint8), cv2.IMREAD_COLOR)
+        if arr is None or not arr.size:
+            return raw_png
+        if arr.shape[1] == vw and arr.shape[0] == vh:
+            return raw_png
+        resized = cv2.resize(arr, (vw, vh), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", resized)
+        return buf.tobytes() if ok else raw_png
 
     async def click(self, x, y):
         await self.move(x, y)

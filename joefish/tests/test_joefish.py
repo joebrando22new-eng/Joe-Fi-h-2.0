@@ -725,3 +725,148 @@ def test_frozen_playwright_browsers_path_and_fallback(tmp_path, monkeypatch):
     assert ba2.pw.chromium.attempts == ["chrome", "msedge"]
 
 
+def test_browser_adapter_maximized_viewport_and_scaling(tmp_path, monkeypatch):
+    """Headed mode launches maximized with no_viewport=True and maps live CSS viewport cleanly."""
+    import base64
+    from adapters import browser as browser_mod
+    from adapters.browser import BrowserAdapter
+
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_bytes(b"fake")
+
+    events = []
+    launched = []
+
+    class FakeCDP:
+        def __init__(self):
+            self.sent = []
+            self.handlers = {}
+
+        def on(self, name, fn):
+            self.handlers[name] = fn
+
+        async def send(self, method, params=None):
+            self.sent.append((method, params))
+            events.append(method)
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 42}
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"clientWidth": 1280, "clientHeight": 580}}
+            return {}
+
+    class FakePage:
+        def __init__(self):
+            self.gotos = []
+
+        async def goto(self, url, wait_until=None):
+            self.gotos.append((url, wait_until))
+            events.append("goto")
+
+        async def screenshot(self, scale=None):
+            img = np.full((580, 1280, 3), 90, dtype=np.uint8)
+            ok, buf = cv2.imencode(".png", img)
+            assert ok
+            return buf.tobytes()
+
+    class FakeContext:
+        def __init__(self):
+            self.page = FakePage()
+            self.pages = [self.page]
+            self.cdp = FakeCDP()
+
+        async def new_cdp_session(self, page):
+            return self.cdp
+
+        async def close(self):
+            pass
+
+    class FakeChromium:
+        def __init__(self):
+            self.executable_path = str(fake_chrome)
+
+        async def launch_persistent_context(self, profile_dir, **kwargs):
+            launched.append((profile_dir, kwargs))
+            return FakeContext()
+
+    class FakePW:
+        def __init__(self):
+            self.chromium = FakeChromium()
+
+        async def stop(self):
+            pass
+
+    class FakeStarter:
+        async def start(self):
+            return FakePW()
+
+    monkeypatch.setattr(browser_mod, "async_playwright", lambda: FakeStarter())
+
+    async def _run():
+        ba = BrowserAdapter()
+        await ba.open(
+            {
+                "url": "https://dragonfury.club",
+                "profile_dir": str(tmp_path / "chrome-prof"),
+                "viewport": [1366, 768],
+                "rect": [0, 115, 1366, 625],
+                "headless": False,
+            }
+        )
+        # Headed mode uses no_viewport + --start-maximized (no fixed viewport clipping)
+        assert len(launched) == 1
+        kw = launched[0][1]
+        assert kw.get("no_viewport") is True
+        assert "viewport" not in kw
+        assert "--start-maximized" in kw["args"]
+        assert "--window-position=0,0" not in kw["args"]
+
+        # CDP maximize runs before page.goto so the login screen initializes maximized
+        assert ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "maximized"}}) in ba.ctx.cdp.sent
+        assert events.index("Browser.setWindowBounds") < events.index("goto")
+        assert (ba.css_w, ba.css_h) == (1280.0, 580.0)
+
+        # Screencast frame from 1920x870 (1280x580 @ 1.5x DPI) crops cleanly to 1366x625
+        raw_frame = np.zeros((870, 1920, 3), dtype=np.uint8)
+        raw_frame[:, :] = (10, 80, 160)
+        ok, jpg = cv2.imencode(".jpg", raw_frame)
+        assert ok
+        await ba._on_frame(
+            {
+                "data": base64.b64encode(jpg.tobytes()).decode(),
+                "metadata": {"deviceWidth": 1280, "deviceHeight": 580},
+                "sessionId": 7,
+            }
+        )
+        assert ba.img is not None
+        assert ba.img.shape == (625, 1366, 3)
+        assert abs(ba.dpr - 1.5) < 1e-6
+
+        # Mouse coordinates map proportionally from logical (1366x768) -> live CSS (1280x580)
+        await ba.move(683, 269)  # logical (683, 384) = exact center of 1366x768
+        mouse_calls = [p for m, p in ba.ctx.cdp.sent if m == "Input.dispatchMouseEvent"]
+        assert len(mouse_calls) == 1
+        assert abs(mouse_calls[0]["x"] - 640.0) < 0.01
+        assert abs(mouse_calls[0]["y"] - 290.0) < 0.01
+
+        # Screenshot normalizes live 1280x580 capture back to logical 1366x768 for Calibrate UI
+        shot_bytes = await ba.screenshot()
+        shot_arr = cv2.imdecode(np.frombuffer(shot_bytes, np.uint8), cv2.IMREAD_COLOR)
+        assert shot_arr is not None
+        assert shot_arr.shape == (768, 1366, 3)
+
+        # Headless mode still uses explicit fixed viewport
+        ba_hl = BrowserAdapter()
+        await ba_hl.open(
+            {
+                "url": "https://dragonfury.club",
+                "profile_dir": str(tmp_path / "chrome-hl"),
+                "viewport": [1366, 768],
+                "headless": True,
+            }
+        )
+        kw_hl = launched[1][1]
+        assert kw_hl["viewport"] == {"width": 1366, "height": 768}
+        assert "no_viewport" not in kw_hl
+        assert "--start-maximized" not in kw_hl["args"]
+
+    asyncio.run(_run())
