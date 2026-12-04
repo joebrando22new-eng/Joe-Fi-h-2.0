@@ -27,10 +27,12 @@ from learn import Model, features
 from ledger import Ledger
 from observe import Observer
 import onfield
-from paths import configure_tesseract, data_dir
+from paths import bundle_dir, configure_tesseract, data_dir
 from policy import TargetPolicy
 from profiler import Profiler
 from profiles import load as load_profile
+import registry
+from game.golden_toad import GAME
 from tremor import Tremor
 
 BASE_DIR = data_dir()
@@ -74,6 +76,7 @@ class Engine:
         self._budget = None
         self.duty = None
         self.contention = None
+        self.profile = None
         self._calibrating = False
         self._pub = 0.0
 
@@ -97,13 +100,46 @@ class Engine:
                 pass
         self.stop_evt.set()
 
+    def _load_selected_profile(self, slug):
+        if not slug or not str(slug).strip():
+            raise ValueError("profile slug required")
+        tdir = self.base_dir / "tables"
+        if not tdir.exists():
+            tdir = bundle_dir() / "tables"
+        tables = registry.load(tdir)
+        if slug not in tables:
+            raise ValueError(f"unknown profile {slug}")
+        table = dict(tables[slug])
+        geom_path = self.base_dir / "profiles" / f"{slug}.yaml"
+        if geom_path.exists():
+            geom = load_profile(geom_path) or {}
+        else:
+            geom = {
+                "signature": f"{table.get('platform', 'local')}/{slug}",
+                "rect": list(GAME["region"]),
+                "cannon_anchor": list(GAME["cannon"]),
+                "foreign_cannons": GAME["foreign"],
+                "hud_fields": dict(GAME["hud"]),
+                "hud_foreign": dict(GAME["hud_foreign"]),
+                "jackpot_rect": list(GAME["jackpot"]),
+                "banner_rect": list(GAME["banner"]),
+                "value_radius": GAME["value_radius"],
+            }
+        merged = {**geom, **table}
+        merged["class_centroids"] = (
+            list(geom.get("classes", [])) if isinstance(geom.get("classes"), list) else []
+        )
+        merged.setdefault("wager_ladder", list(table["stake_ladder"]))
+        return merged
+
     def start(self, dry_run=False, adapter="browser", spec=None, slug=None, attempt=0):
         if self.running():
             return
+        self.profile = self._load_selected_profile(slug)
         self.dry = dry_run
         self.adapter_kind = adapter
         self.spec = dict(spec or {})
-        self.slug = slug or "golden_toad"
+        self.slug = slug
         self.attempt = attempt
         self.hit_target = False
         self.stop_evt.clear()
@@ -172,7 +208,7 @@ class Engine:
             self.frames.put(buf.tobytes())
 
     async def _loop(self):
-        prof = load_profile(self.base_dir / "profiles" / f"{self.slug}.yaml")
+        prof = self.profile or self._load_selected_profile(self.slug)
         with open(self.base_dir / "config.yaml", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
         W, H = prof["rect"][2], prof["rect"][3]
@@ -188,8 +224,11 @@ class Engine:
 
         values = {
             k: (float(v["value"]), int(v["shots_est"]), v.get("provenance", "exact"))
-            for k, v in prof["values"].items()
+            for k, v in (prof.get("values") or {}).items()
         }
+        for k, v in (prof.get("classes") or {}).items():
+            if isinstance(v, (int, float)):
+                values[k] = (float(v), max(1, int(round(float(v) ** 0.55))), "exact")
         cannon = tuple(prof["cannon_anchor"])
         tremor = Tremor(cfg["tremor"]["sigma_px"], cfg["tremor"]["saccade_p"])
         ctl = self._ctl = Controls(a, cfg, tremor)
@@ -202,7 +241,7 @@ class Engine:
             cannon, W, H, foreign_cannons=prof.get("foreign_cannons")
         )
         self.profiler = Profiler(W, H)
-        det = Detector(prof, values, cannon)
+        det = Detector({**prof, "classes": prof.get("class_centroids", [])}, values, cannon)
         ledger = Ledger(
             prof["signature"],
             prof.get("modeled_rtp", 0.95),

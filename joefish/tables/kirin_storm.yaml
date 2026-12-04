@@ -1,0 +1,13 @@
+id: kirin_storm
+platform: vblink
+display: Kirin Storm
+status: avoid
+hud_type: moving_pill
+plate: entries
+ceiling_per_24h: 150
+ceiling_slots: 3
+target_band: [10, 40]
+ev_floor: 0.7
+stake_ladder: [0.10, 0.20]
+min_seats: 5
+classes: {small: 2, mid: 10, gold: 30, crimson: 60, boss: 180}
