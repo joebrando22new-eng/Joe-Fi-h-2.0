@@ -294,6 +294,7 @@ class Engine:
             bal = state.get("balance")
             if bal is not None:
                 self.status["balance"] = bal
+                budget.set_balance(bal, cfg["goal"]["fraction"])
                 policy.note(bal)
                 if policy.halt(bal):
                     self.hit_target = True
@@ -449,40 +450,46 @@ class Engine:
                 if not pick and band_reason.startswith("outside band"):
                     ledger.refuse("band", band_reason, now)
                 if pick:
-                    lt_ms = self.contention.lifetime_ms(pick[2], now)
-                    budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
-                    if lt_ms > budget_ms:
-                        c_reason = (
-                            "uncontested"
-                            if math.isinf(lt_ms)
-                            else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
-                        )
-                        ledger.refuse("contention", c_reason, now)
+                    bal_chk = self.status["balance"] if self.status["balance"] is not None else start_bal
+                    arm_ok, arm_reason = budget.can_arm(bal_chk)
+                    if not arm_ok:
+                        ledger.refuse("budget", arm_reason, now)
                         await ctl.fire_off()
                     else:
-                        ok, reason = self.duty.allow(now, pick[3])
-                        if not ok:
-                            ledger.refuse("duty", reason, now)
+                        lt_ms = self.contention.lifetime_ms(pick[2], now)
+                        budget_ms = float(cfg["latency_budget_ms"]) + float(cfg["burst_ms"])
+                        if lt_ms > budget_ms:
+                            c_reason = (
+                                "uncontested"
+                                if math.isinf(lt_ms)
+                                else f"lifetime {lt_ms:.0f}ms > {budget_ms:.0f}ms"
+                            )
+                            ledger.refuse("contention", c_reason, now)
                             await ctl.fire_off()
                         else:
-                            if not self.dry:
-                                await ctl.aim(pick[0], pick[1], params.get("still_px"))
-                                await ctl.fire_on()
-                            self.duty.fired(now)
-                            ledger.shot(
-                                pick[2],
-                                budget.wager(),
-                                features(
+                            ok, reason = self.duty.allow(now, pick[3])
+                            if not ok:
+                                ledger.refuse("duty", reason, now)
+                                await ctl.fire_off()
+                            else:
+                                if not self.dry:
+                                    await ctl.aim(pick[0], pick[1], params.get("still_px"))
+                                    await ctl.fire_on()
+                                self.duty.fired(now)
+                                ledger.shot(
                                     pick[2],
-                                    W,
-                                    H,
-                                    cannon,
-                                    0.0,
                                     budget.wager(),
-                                    self.model.rate(pick[2].cls),
-                                    now,
-                                ),
-                            )
+                                    features(
+                                        pick[2],
+                                        W,
+                                        H,
+                                        cannon,
+                                        0.0,
+                                        budget.wager(),
+                                        self.model.rate(pick[2].cls),
+                                        now,
+                                    ),
+                                )
                 if pick and aim.should_abandon(now):
                     aim.current = None
                 if not pick or self.dry:

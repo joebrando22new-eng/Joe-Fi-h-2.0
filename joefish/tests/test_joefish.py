@@ -393,10 +393,11 @@ def test_measure_cost_and_budget_usage():
 
     prof["cost_per_level"] = costs
     b = Budget(cfg, 20.0, prof)
+    b.set_wager(0.2)
     assert b.wager() == 0.2
-    b.level = 2
+    b.set_wager(0.5)
     assert b.wager() == 0.5
-    b.level = 3
+    b.set_wager(1.0)
     assert b.wager() == 1.0
 
 
