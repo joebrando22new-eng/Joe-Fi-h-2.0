@@ -18,6 +18,11 @@ def bundle_dir() -> Path:
 
 def data_dir() -> Path:
     """Writable directory for user config, profiles, models, habits, and logs."""
+    override = os.environ.get("JOEFISH_DATA_DIR", "").strip()
+    if override:
+        root = Path(override).expanduser()
+        _seed_data_dir(bundle_dir(), root)
+        return root
     if not is_frozen():
         return Path(__file__).resolve().parent.parent
     if sys.platform == "win32":
@@ -47,7 +52,16 @@ def _seed_data_dir(src: Path, dst: Path) -> None:
 
 
 def configure_tesseract() -> str | None:
-    """Locate Tesseract binary on Windows standard install locations if not already on PATH."""
+    """Locate Tesseract binary via TESSERACT_CMD, PATH, or standard Windows install locations."""
+    env_cmd = os.environ.get("TESSERACT_CMD", "").strip()
+    if env_cmd and Path(env_cmd).is_file():
+        try:
+            import pytesseract
+
+            pytesseract.pytesseract.tesseract_cmd = env_cmd
+        except Exception:
+            pass
+        return env_cmd
     found = shutil.which("tesseract")
     if found:
         return found
