@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import math
 from typing import Sequence
 
@@ -263,3 +264,43 @@ class BudgetPolicyEngine:
         return BudgetDecision(allow_fire=True, stake=snapped_stake, reason="OK")
 
     decide = evaluate
+
+
+@dataclass(frozen=True, slots=True)
+class FinancialSummary:
+    """Exact fixed-point Decimal financial accounting summary."""
+
+    total_cost: Decimal
+    gross_return: Decimal
+    net_result: Decimal
+    observed_rtp: Decimal | None
+
+
+def summarize(
+    costs: Sequence[Decimal],
+    returns: Sequence[Decimal],
+) -> FinancialSummary:
+    """Compute exact wager-weighted Decimal financial summary with fail-closed validation."""
+    if len(costs) != len(returns):
+        raise ValueError(
+            f"Unmatched financial observations: {len(costs)} costs vs {len(returns)} returns"
+        )
+
+    total_cost = Decimal("0")
+    gross_return = Decimal("0")
+    for c, r in zip(costs, returns):
+        if not isinstance(c, Decimal) or not isinstance(r, Decimal):
+            raise TypeError("costs and returns must contain Decimal instances")
+        if not c.is_finite() or not r.is_finite():
+            raise ValueError("Financial amounts must be finite Decimals")
+        if c < Decimal("0") or r < Decimal("0"):
+            raise ValueError(f"Negative financial amount: cost={c!r}, return={r!r}")
+        total_cost += c
+        gross_return += r
+
+    return FinancialSummary(
+        total_cost=total_cost,
+        gross_return=gross_return,
+        net_result=gross_return - total_cost,
+        observed_rtp=(gross_return / total_cost if total_cost > Decimal("0") else None),
+    )

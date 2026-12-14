@@ -18,3 +18,30 @@
 18 tier-1 invariant tests (one per invariant, must be 100%)
 19 README key table + .env.example
 20 delete dead paths, run full suite, final audit
+
+---
+
+## ISSUE-021 — Overlapping Repository Entry Points (Architecture A vs Architecture B)
+- **Priority:** Critical
+- **Status:** Resolved (`consolidate/joefish-v2`)
+- **Affected Files:** `harness/app_gui.py`, `harness/cli.py`, `joefish/app.py`, `joefish/run.py`
+- **Resolution:** Documented zero cross-imports in `ARCHITECTURE.md` and `ENTRYPOINTS.md`. Designated Architecture A (root 9-package engine) as authoritative; preserved `joefish/` intact as a separate legacy browser agent.
+
+## ISSUE-022 — Reference Specs vs Production Modules under `joefish/docs/spec/`
+- **Priority:** High
+- **Status:** Resolved (`consolidate/joefish-v2`)
+- **Affected Files:** `joefish/docs/spec/{ceiling,contend,duty,fill,prep,readverify,registry}.py`
+- **Rule:** Files under `joefish/docs/spec/` are earlier reference specifications and MUST NOT be edited as production source code (`joefish/src/` is active).
+
+## ISSUE-023 — `best_table()` Fallback Bug & Unweighted RTP in `joefish/src/`
+- **Priority:** High
+- **Status:** Resolved (`consolidate/joefish-v2`)
+- **Affected Files:** `joefish/src/returns.py`, `joefish/src/ledger.py`
+- **Resolution:** Repaired `best_table()` fallback from `min()` to `max()` over non-`"drop"` tables; exposed `wager_weighted_rtp()` in `Ledger.summary()`.
+
+## ISSUE-024 — Heavy-Tail CUSUM Calibration & Out-of-Sample Experiment Validation
+- **Priority:** High
+- **Status:** Resolved (`consolidate/joefish-v2`)
+- **Affected Files:** `policy/cusum.py`, `telemetry/history_store.py`, `tools/recursive_tuner.py`
+- **Resolution:** Added unified `ChangeDetector` protocol (`BernoulliCusum`, `GaussianCusum`, `EwmaDetector`), append-only UUID observations + non-destructive corrections, and held-out train/val/test experiment gating.
+

@@ -297,3 +297,129 @@ def run_recursive_improvement_step(
         champion_drawdown=champ_metrics.max_drawdown_percent,
         candidate_drawdown=cand_metrics.max_drawdown_percent,
     )
+
+
+@dataclass(frozen=True)
+class ExperimentRecord:
+    """Reproducible out-of-sample experiment record guarding against train/test leakage."""
+
+    experiment_id: str
+    model_version: str
+    dataset_version: str
+    seed: int | None
+    champion_params: dict[str, float]
+    candidate_params: dict[str, float]
+    train_score: float
+    val_score: float
+    test_score: float
+    champion_val_score: float
+    champion_test_score: float
+    candidate_test_drawdown: float
+    champion_test_drawdown: float
+    runtime_ms: float
+    promoted: bool
+    reason: str
+
+
+def run_validated_experiment(
+    train_evaluator: Callable[[dict[str, float]], EvaluationMetrics | tuple[float, float] | Mapping[str, float]],
+    val_evaluator: Callable[[dict[str, float]], EvaluationMetrics | tuple[float, float] | Mapping[str, float]],
+    test_evaluator: Callable[[dict[str, float]], EvaluationMetrics | tuple[float, float] | Mapping[str, float]],
+    *,
+    model_version: str = "soft-params-v2",
+    dataset_version: str = "synthetic-v1",
+    learned_params_path: str | Path = "config/learned_params.json",
+    ledger_path: str | Path = "telemetry/improvement_ledger.jsonl",
+    mutation_scale: float = 0.10,
+    seed: int | None = 42,
+    candidate_override: Mapping[str, float] | None = None,
+) -> ExperimentRecord:
+    """Evaluate candidate on train, validation, and untouched test splits before promoting.
+
+    Rejects promotion if candidate degrades on validation OR held-out test, or increases
+    held-out drawdown — preventing memorization of training data.
+    """
+    t0 = time.perf_counter()
+    params_file = Path(learned_params_path)
+    ledger_file = Path(ledger_path)
+    generation, champion_params = _load_champion(params_file)
+
+    if candidate_override is not None:
+        merged = dict(champion_params)
+        merged.update(candidate_override)
+        candidate_params = _validate_and_clamp_params(merged)
+    else:
+        candidate_params = _propose_bounded_mutation(
+            champion_params,
+            mutation_scale=mutation_scale,
+            rng=random.Random(seed),
+        )
+
+    champ_train = _parse_metrics(train_evaluator(dict(champion_params)))
+    cand_train = _parse_metrics(train_evaluator(dict(candidate_params)))
+    champ_val = _parse_metrics(val_evaluator(dict(champion_params)))
+    cand_val = _parse_metrics(val_evaluator(dict(candidate_params)))
+    champ_test = _parse_metrics(test_evaluator(dict(champion_params)))
+    cand_test = _parse_metrics(test_evaluator(dict(candidate_params)))
+
+    promoted = False
+    if not all(
+        math.isfinite(x)
+        for x in (
+            cand_train.composite_score,
+            cand_val.composite_score,
+            cand_test.composite_score,
+            cand_test.max_drawdown_percent,
+        )
+    ):
+        reason = "REJECTED_NON_FINITE"
+    elif cand_train.composite_score <= champ_train.composite_score:
+        reason = "REJECTED_NO_TRAIN_IMPROVEMENT"
+    elif cand_val.composite_score <= champ_val.composite_score:
+        reason = "REJECTED_VALIDATION_REGRESSION"
+    elif cand_test.composite_score <= champ_test.composite_score:
+        reason = "REJECTED_HELDOUT_TEST_REGRESSION"
+    elif cand_test.max_drawdown_percent > champ_test.max_drawdown_percent:
+        reason = "REJECTED_HELDOUT_DRAWDOWN_INCREASED"
+    else:
+        promoted = True
+        _save_champion_atomic(params_file, generation + 1, candidate_params)
+        reason = "PROMOTED_OUT_OF_SAMPLE"
+
+    runtime_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    exp_id = f"exp-{_next_cycle_id(ledger_file):06d}"
+    _append_ledger_entry(
+        ledger_file,
+        {
+            "experiment_id": exp_id,
+            "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "model_version": model_version,
+            "dataset_version": dataset_version,
+            "seed": seed,
+            "promoted": promoted,
+            "reason": reason,
+            "train_score": cand_train.composite_score,
+            "val_score": cand_val.composite_score,
+            "test_score": cand_test.composite_score,
+            "runtime_ms": runtime_ms,
+        },
+    )
+
+    return ExperimentRecord(
+        experiment_id=exp_id,
+        model_version=model_version,
+        dataset_version=dataset_version,
+        seed=seed,
+        champion_params=candidate_params if promoted else champion_params,
+        candidate_params=candidate_params,
+        train_score=cand_train.composite_score,
+        val_score=cand_val.composite_score,
+        test_score=cand_test.composite_score,
+        champion_val_score=champ_val.composite_score,
+        champion_test_score=champ_test.composite_score,
+        candidate_test_drawdown=cand_test.max_drawdown_percent,
+        champion_test_drawdown=champ_test.max_drawdown_percent,
+        runtime_ms=runtime_ms,
+        promoted=promoted,
+        reason=reason,
+    )

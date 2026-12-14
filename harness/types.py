@@ -7,7 +7,10 @@ pure standard-library Python with zero imports from sibling packages.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime
+from decimal import Decimal
 from enum import Enum
+import math
 from typing import Any, Mapping
 
 
@@ -15,6 +18,15 @@ from typing import Any, Mapping
 TIER1_MIN_DIGIT_CONFIDENCE_FLOOR: float = 0.86
 TIER1_MIN_BEST_RUNNER_UP_MARGIN: float = 0.05
 TIER1_ABSTAIN_ON_DECIMALS: bool = True
+
+
+class Evidence(str, Enum):
+    """Epistemic provenance tag distinguishing verified facts from estimates."""
+
+    VERIFIED = "verified"
+    OBSERVED = "observed"
+    ESTIMATED = "estimated"
+    UNKNOWN = "unknown"
 
 
 class SessionState(str, Enum):
@@ -121,3 +133,70 @@ class BalanceRead:
             and self.confidence >= TIER1_MIN_DIGIT_CONFIDENCE_FLOOR
             and self.runner_up_margin >= TIER1_MIN_BEST_RUNNER_UP_MARGIN
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """Standardized immutable event observation validated at the ingestion boundary."""
+
+    event_id: str
+    session_id: str
+    timestamp: datetime
+    category: str
+    cost: Decimal | None
+    gross_return: Decimal | None
+    evidence: Evidence
+    source: str
+    confidence: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.event_id.strip():
+            raise ValueError("event_id must be non-empty")
+        if not self.session_id.strip():
+            raise ValueError("session_id must be non-empty")
+        if not isinstance(self.timestamp, datetime):
+            raise TypeError(f"timestamp must be a datetime, got {type(self.timestamp).__name__}")
+        if self.cost is not None:
+            if not isinstance(self.cost, Decimal) or not self.cost.is_finite() or self.cost < Decimal("0"):
+                raise ValueError(f"cost must be a finite non-negative Decimal, got {self.cost!r}")
+        if self.gross_return is not None:
+            if (
+                not isinstance(self.gross_return, Decimal)
+                or not self.gross_return.is_finite()
+                or self.gross_return < Decimal("0")
+            ):
+                raise ValueError(
+                    f"gross_return must be a finite non-negative Decimal, got {self.gross_return!r}"
+                )
+        if self.confidence is not None:
+            if (
+                isinstance(self.confidence, bool)
+                or not math.isfinite(float(self.confidence))
+                or not (0.0 <= float(self.confidence) <= 1.0)
+            ):
+                raise ValueError(f"confidence must be in [0.0, 1.0], got {self.confidence!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class StatisticalEstimate:
+    """Statistical estimate carrying sample size, bounds, provenance, and model version."""
+
+    name: str
+    value: float | None
+    sample_count: int
+    lower_bound: float | None
+    upper_bound: float | None
+    evidence: Evidence
+    model_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class RecognitionResult:
+    """Structured visual/OCR measurement preserving uncertainty and rejection reasons."""
+
+    value: str | None
+    confidence: float
+    method: str
+    model_version: str
+    verified: bool
+    rejection_reason: str | None = None
