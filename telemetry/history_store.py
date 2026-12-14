@@ -3,11 +3,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
 from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Mapping
+import uuid
+
+from harness.types import Evidence, Observation
+
+
+MICRO_SCALE: Decimal = Decimal("1000000")
+HISTORY_SCHEMA_VERSION: int = 2
+
+
+def _decimal_to_micros(val: Decimal | None) -> int | None:
+    if val is None:
+        return None
+    return int((val * MICRO_SCALE).to_integral_value())
+
+
+def _micros_to_decimal(val: int | None) -> Decimal | None:
+    if val is None:
+        return None
+    return Decimal(val) / MICRO_SCALE
 
 
 @dataclass(frozen=True)
@@ -27,7 +49,9 @@ class CusumLogRecord:
 
 
 class PersistentHistoryStore:
-    """Long-term SQLite WAL database storing ``cusum_history`` and ``session_outcomes``."""
+    """Long-term SQLite WAL database storing ``cusum_history``, ``session_outcomes``,
+    append-only ``observations`` + ``observation_corrections``, and ``experiment_runs``.
+    """
 
     def __init__(self, db_path: str | Path = "telemetry/joefish_history.db") -> None:
         self.db_path: Path = Path(db_path)
@@ -51,8 +75,15 @@ class PersistentHistoryStore:
             conn = self._require_conn()
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_utc REAL NOT NULL,
+                    description TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS cusum_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     table_fingerprint TEXT NOT NULL,
@@ -93,7 +124,68 @@ class PersistentHistoryStore:
                     ON session_outcomes (table_fingerprint, room_name, ts_utc DESC);
                 """
             )
+            self._apply_migrations(conn)
             conn.commit()
+
+    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+        applied = {
+            int(row["version"])
+            for row in conn.execute("SELECT version FROM schema_migrations;").fetchall()
+        }
+        now = time.time()
+        if 1 not in applied:
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_utc, description) VALUES (?, ?, ?);",
+                (1, now, "Base cusum_history and session_outcomes schema"),
+            )
+        if 2 not in applied:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS observations (
+                    event_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    ts_utc REAL NOT NULL,
+                    category TEXT NOT NULL,
+                    cost_micros INTEGER,
+                    gross_return_micros INTEGER,
+                    evidence TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    confidence REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_observations_session_ts
+                    ON observations (session_id, ts_utc ASC);
+
+                CREATE TABLE IF NOT EXISTS observation_corrections (
+                    correction_id TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL REFERENCES observations(event_id),
+                    ts_utc REAL NOT NULL,
+                    corrected_cost_micros INTEGER,
+                    corrected_gross_return_micros INTEGER,
+                    reason TEXT NOT NULL,
+                    source TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_obs_corrections_event_ts
+                    ON observation_corrections (event_id, ts_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS experiment_runs (
+                    experiment_id TEXT PRIMARY KEY,
+                    ts_utc REAL NOT NULL,
+                    model_version TEXT NOT NULL,
+                    dataset_version TEXT NOT NULL,
+                    seed INTEGER,
+                    train_score REAL NOT NULL,
+                    val_score REAL NOT NULL,
+                    test_score REAL NOT NULL,
+                    promoted INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    params_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_utc, description) VALUES (?, ?, ?);",
+                (2, now, "Append-only UUID observations, corrections audit trail, and experiment_runs"),
+            )
 
     @property
     def journal_mode(self) -> str:
@@ -302,6 +394,181 @@ class PersistentHistoryStore:
                     (str(table_fingerprint), int(limit)),
                 ).fetchall()
             return [dict(row) for row in rows]
+
+    @property
+    def schema_version(self) -> int:
+        """Highest applied SQLite migration version."""
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations;").fetchone()
+            return int(row["v"]) if row and row["v"] is not None else 0
+
+    def append_observation(self, obs: Observation) -> str:
+        """Persist an immutable Observation row without overwriting existing records."""
+        if not isinstance(obs, Observation):
+            raise TypeError(f"Expected Observation, got {type(obs).__name__}")
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    event_id, session_id, ts_utc, category,
+                    cost_micros, gross_return_micros,
+                    evidence, source, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    obs.event_id,
+                    obs.session_id,
+                    float(obs.timestamp.timestamp()),
+                    obs.category,
+                    _decimal_to_micros(obs.cost),
+                    _decimal_to_micros(obs.gross_return),
+                    obs.evidence.value,
+                    obs.source,
+                    obs.confidence,
+                ),
+            )
+            conn.commit()
+            return obs.event_id
+
+    def record_correction(
+        self,
+        event_id: str,
+        *,
+        corrected_cost: Decimal | None = None,
+        corrected_gross_return: Decimal | None = None,
+        reason: str,
+        source: str = "audit_correction",
+        correction_id: str | None = None,
+        ts_utc: float | None = None,
+    ) -> str:
+        """Append a non-destructive correction event linked to an original observation."""
+        if not reason.strip():
+            raise ValueError("Correction reason must be non-empty")
+        for label, dec_val in (("corrected_cost", corrected_cost), ("corrected_gross_return", corrected_gross_return)):
+            if dec_val is not None:
+                if not isinstance(dec_val, Decimal) or not dec_val.is_finite() or dec_val < Decimal("0"):
+                    raise ValueError(f"{label} must be a finite non-negative Decimal, got {dec_val!r}")
+        cid = correction_id or str(uuid.uuid4())
+        stamp = time.time() if ts_utc is None else float(ts_utc)
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT INTO observation_corrections (
+                    correction_id, event_id, ts_utc,
+                    corrected_cost_micros, corrected_gross_return_micros,
+                    reason, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    cid,
+                    str(event_id),
+                    stamp,
+                    _decimal_to_micros(corrected_cost),
+                    _decimal_to_micros(corrected_gross_return),
+                    reason.strip(),
+                    str(source),
+                ),
+            )
+            conn.commit()
+            return cid
+
+    def fetch_corrected_observations(self, session_id: str | None = None) -> list[Observation]:
+        """Return analytical view merging original observations with their latest correction (if any)."""
+        with self._lock:
+            conn = self._require_conn()
+            if session_id is None:
+                rows = conn.execute("SELECT * FROM observations ORDER BY ts_utc ASC;").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM observations WHERE session_id = ? ORDER BY ts_utc ASC;",
+                    (str(session_id),),
+                ).fetchall()
+
+            results: list[Observation] = []
+            for row in rows:
+                corr = conn.execute(
+                    """
+                    SELECT corrected_cost_micros, corrected_gross_return_micros, source
+                    FROM observation_corrections
+                    WHERE event_id = ?
+                    ORDER BY ts_utc DESC, rowid DESC
+                    LIMIT 1;
+                    """,
+                    (row["event_id"],),
+                ).fetchone()
+                cost_m = row["cost_micros"]
+                ret_m = row["gross_return_micros"]
+                ev = Evidence(str(row["evidence"]))
+                src = str(row["source"])
+                if corr is not None:
+                    if corr["corrected_cost_micros"] is not None:
+                        cost_m = corr["corrected_cost_micros"]
+                    if corr["corrected_gross_return_micros"] is not None:
+                        ret_m = corr["corrected_gross_return_micros"]
+                    ev = Evidence.VERIFIED
+                    src = f"{src} -> {corr['source']}"
+
+                results.append(
+                    Observation(
+                        event_id=str(row["event_id"]),
+                        session_id=str(row["session_id"]),
+                        timestamp=datetime.fromtimestamp(float(row["ts_utc"]), tz=timezone.utc),
+                        category=str(row["category"]),
+                        cost=_micros_to_decimal(cost_m),
+                        gross_return=_micros_to_decimal(ret_m),
+                        evidence=ev,
+                        source=src,
+                        confidence=(None if row["confidence"] is None else float(row["confidence"])),
+                    )
+                )
+            return results
+
+    def log_experiment_run(
+        self,
+        *,
+        experiment_id: str,
+        model_version: str,
+        dataset_version: str,
+        seed: int | None,
+        train_score: float,
+        val_score: float,
+        test_score: float,
+        promoted: bool,
+        reason: str,
+        params: Mapping[str, Any],
+        ts_utc: float | None = None,
+    ) -> str:
+        """Persist a reproducible out-of-sample experiment run record."""
+        stamp = time.time() if ts_utc is None else float(ts_utc)
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO experiment_runs (
+                    experiment_id, ts_utc, model_version, dataset_version,
+                    seed, train_score, val_score, test_score,
+                    promoted, reason, params_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    str(experiment_id),
+                    stamp,
+                    str(model_version),
+                    str(dataset_version),
+                    seed,
+                    float(train_score),
+                    float(val_score),
+                    float(test_score),
+                    1 if promoted else 0,
+                    str(reason),
+                    json.dumps(dict(params), sort_keys=True),
+                ),
+            )
+            conn.commit()
+            return str(experiment_id)
 
     def close(self) -> None:
         """Checkpoint WAL with TRUNCATE and close the SQLite connection idempotently."""

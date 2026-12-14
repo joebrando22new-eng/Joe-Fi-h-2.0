@@ -135,6 +135,9 @@ class Ledger:
     def rtp(self):
         return self.r_sum / self.n if self.n else 0.0
 
+    def wager_weighted_rtp(self):
+        return self.returned / self.wagered if self.wagered > 0 else 0.0
+
     def sd(self):
         if self.n < 2:
             return 0.0
@@ -154,6 +157,7 @@ class Ledger:
             "wagered": round(self.wagered, 2),
             "returned": round(self.returned, 2),
             "rtp": round(self.rtp(), 4),
+            "wager_weighted_rtp": round(self.wager_weighted_rtp(), 4),
             "r_sq": round(self.r_sq, 4),
             "modeled": self.modeled,
             "z": round(self.z(), 2),
