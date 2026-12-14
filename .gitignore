@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
 
 # Packaging, PyInstaller outputs & virtual environments
 build/
@@ -19,6 +21,9 @@ telemetry/*.db
 telemetry/*.db-wal
 telemetry/*.db-shm
 telemetry/improvement_ledger.jsonl
+telemetry/last_selftest.json
+telemetry/diagnostics_report.json
+telemetry/backups/
 telemetry/templates/session_templates.json
 telemetry/templates/golden_dragon_templates.json
 config/boxes.json

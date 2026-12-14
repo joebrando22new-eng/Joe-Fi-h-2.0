@@ -469,6 +469,22 @@ class JoeFishApp:
         )
         self.min_btn.pack(side=tk.RIGHT, fill=tk.Y)
 
+        self.diag_btn = tk.Button(
+            self.top_bar,
+            text="Diag",
+            command=self.open_diagnostics_dialog,
+            bg=BG_PANEL,
+            fg=FG_ACCENT,
+            activebackground=BG_BTN_HOVER,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            padx=6,
+            font=("Segoe UI", 8, "bold"),
+            bd=0,
+        )
+        self.diag_btn.pack(side=tk.RIGHT, fill=tk.Y)
+
         # Bind window dragging on the top bar & brand title.
         for drag_widget in (self.top_bar, self.brand_label):
             drag_widget.bind("<ButtonPress-1>", self._start_drag)
@@ -1522,14 +1538,140 @@ class JoeFishApp:
         except tk.TclError:
             pass
 
+    def open_diagnostics_dialog(self) -> None:
+        """Open the JoeFi$h 2.0 System Diagnostics panel with live self-test and sanitized export."""
+        from harness.diagnostics import (
+            export_sanitized_diagnostics,
+            format_diagnostics_table,
+            run_diagnostics,
+        )
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("JoeFi$h 2.0 — System Diagnostics")
+        dlg.configure(bg=BG_DARK)
+        dlg.geometry("680x460")
+        dlg.attributes("-topmost", True)
+
+        text_box = tk.Text(
+            dlg,
+            bg=BG_TERMINAL,
+            fg=FG_PRIMARY,
+            font=("Consolas", 9),
+            relief=tk.FLAT,
+            padx=10,
+            pady=10,
+            wrap=tk.NONE,
+        )
+        text_box.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 4))
+
+        state_holder: dict[str, object] = {}
+
+        def _render(execute_st: bool = False) -> None:
+            rep = run_diagnostics(config_path=self.config_path, execute_selftest=execute_st)
+            state_holder["report"] = rep
+            text_box.configure(state=tk.NORMAL)
+            text_box.delete("1.0", tk.END)
+            text_box.insert("1.0", format_diagnostics_table(rep))
+            text_box.configure(state=tk.DISABLED)
+
+        def _export() -> None:
+            rep = state_holder.get("report")
+            if rep is None:
+                _render(False)
+                rep = state_holder["report"]
+            out = export_sanitized_diagnostics(rep)  # type: ignore[arg-type]
+            status_lbl.configure(text=f"Exported sanitized report -> {out}")
+
+        btn_row = tk.Frame(dlg, bg=BG_DARK)
+        btn_row.pack(fill=tk.X, padx=8, pady=(2, 8))
+        tk.Button(
+            btn_row,
+            text="RUN SELF TEST",
+            command=lambda: _render(True),
+            bg=GREEN_START,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Button(
+            btn_row,
+            text="EXPORT DIAGNOSTICS",
+            command=_export,
+            bg=BG_BTN,
+            fg=FG_PRIMARY,
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        status_lbl = tk.Label(
+            btn_row,
+            text="Live component verification (no simulated green states)",
+            bg=BG_DARK,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+        )
+        status_lbl.pack(side=tk.RIGHT)
+        _render(False)
+
     def run(self) -> int:
         """Enter the Tkinter main loop."""
         self.root.mainloop()
         return 0
 
 
-def main(config_path: str | Path = "config/joefish_v2.json") -> int:
-    """Launch the JoeFish 2.0 floating control bar GUI."""
+def main(config_path: str | Path = "config/joefish_v2.json", argv: list[str] | None = None) -> int:
+    """Launch JoeFish 2.0 GUI or execute headless diagnostic flags (--version/--selftest/--diagnostics/--smoke)."""
+    cli_args = list(sys.argv[1:] if argv is None else argv)
+    if any(
+        flag in cli_args
+        for flag in ("--version", "--selftest", "--diagnostics", "--smoke", "--export-diagnostics")
+    ):
+        from harness.diagnostics import (
+            APP_VERSION,
+            export_sanitized_diagnostics,
+            format_diagnostics_table,
+            get_build_commit,
+            run_diagnostics,
+            run_selftest,
+            run_smoke,
+        )
+
+        export_path: str | None = None
+        if "--export-diagnostics" in cli_args:
+            idx = cli_args.index("--export-diagnostics")
+            if idx + 1 < len(cli_args):
+                export_path = cli_args[idx + 1]
+
+        resolved_cfg = resolve_config_path(config_path)
+        if "--version" in cli_args:
+            print(f"JoeFi$h {APP_VERSION} ({get_build_commit()})")
+            return 0
+        if "--smoke" in cli_args:
+            ok, rep = run_smoke(config_path=resolved_cfg)
+            print(format_diagnostics_table(rep))
+            if export_path:
+                export_sanitized_diagnostics(rep, export_path)
+            return 0 if ok else 1
+        if "--selftest" in cli_args:
+            ok, checks = run_selftest(config_path=resolved_cfg)
+            for item in checks:
+                print(f"[{item.status}] {item.name}: {item.detail}")
+            if export_path:
+                rep = run_diagnostics(config_path=resolved_cfg, execute_selftest=False)
+                export_sanitized_diagnostics(rep, export_path)
+            return 0 if ok else 1
+
+        rep = run_diagnostics(config_path=resolved_cfg, execute_selftest=False)
+        if "--diagnostics" in cli_args:
+            print(format_diagnostics_table(rep))
+        if export_path:
+            out = export_sanitized_diagnostics(rep, export_path)
+            print(f"Exported sanitized diagnostics to {out}")
+        return 0 if rep.overall_ok else 1
+
     enable_windows_dpi_awareness()
     app = JoeFishApp(config_path=config_path)
     return app.run()

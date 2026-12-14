@@ -76,4 +76,8 @@ def best_table(exclude=(), path="./returns.jsonl"):
     if not solid:
         return None
     hot = [r for r in solid if r["verdict"] == "hot"]
-    return (max(hot, key=lambda r: r["z"]) if hot else min(solid, key=lambda r: r["z"]))["sig"]
+    if hot:
+        return max(hot, key=lambda r: r["z"])["sig"]
+    viable = [r for r in solid if r["verdict"] != "drop"]
+    pool = viable if viable else solid
+    return max(pool, key=lambda r: r["z"])["sig"]

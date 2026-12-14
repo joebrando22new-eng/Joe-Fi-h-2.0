@@ -9,6 +9,15 @@ from typing import Sequence
 
 from config.profiles import PLATFORM_PROFILES, find_profile_by_fingerprint, get_default_profile
 from harness.app_gui import JoeFishApp, enable_windows_dpi_awareness, resolve_config_path
+from harness.diagnostics import (
+    APP_VERSION,
+    export_sanitized_diagnostics,
+    format_diagnostics_table,
+    get_build_commit,
+    run_diagnostics,
+    run_selftest,
+    run_smoke,
+)
 from harness.hotkey_guard import HotkeyEmergencyGuard
 from harness.live_loop import ContinuousSessionRunner
 from safety.session_fsm import JoeFishSessionFsm
@@ -19,7 +28,23 @@ def build_parser() -> argparse.ArgumentParser:
         prog="joefish",
         description="JoeFish 2.0 pure-Python Windows fish-table runtime CLI",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="store_true", help="Print JoeFi$h 2.0 version and commit")
+    parser.add_argument("--selftest", action="store_true", help="Run safe offline self-test and exit")
+    parser.add_argument("--diagnostics", action="store_true", help="Print System Diagnostics report")
+    parser.add_argument("--smoke", action="store_true", help="Run packaged-app offline smoke check")
+    parser.add_argument(
+        "--export-diagnostics",
+        type=str,
+        default=None,
+        help="Write sanitized JSON diagnostics report to the specified path",
+    )
+    parser.add_argument(
+        "--diag-config",
+        type=str,
+        default="config/joefish_v2.json",
+        help="Configuration JSON used by --selftest / --diagnostics / --smoke",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     launch_p = sub.add_parser("launch", help="Launch a verified headless continuous session")
     launch_p.add_argument(
@@ -142,11 +167,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for `joefish`."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.version:
+        print(f"JoeFi$h {APP_VERSION} ({get_build_commit()})")
+        return 0
+    if args.smoke:
+        ok, report = run_smoke(config_path=resolve_config_path(args.diag_config))
+        print(format_diagnostics_table(report))
+        if args.export_diagnostics:
+            export_sanitized_diagnostics(report, args.export_diagnostics)
+        return 0 if ok else 1
+    if args.selftest:
+        ok, checks = run_selftest(config_path=resolve_config_path(args.diag_config))
+        for item in checks:
+            print(f"[{item.status}] {item.name}: {item.detail}")
+        if args.export_diagnostics:
+            rep = run_diagnostics(config_path=resolve_config_path(args.diag_config), execute_selftest=False)
+            export_sanitized_diagnostics(rep, args.export_diagnostics)
+        return 0 if ok else 1
+    if args.diagnostics or args.export_diagnostics:
+        report = run_diagnostics(config_path=resolve_config_path(args.diag_config), execute_selftest=False)
+        if args.diagnostics:
+            print(format_diagnostics_table(report))
+        if args.export_diagnostics:
+            out_path = export_sanitized_diagnostics(report, args.export_diagnostics)
+            print(f"Exported sanitized diagnostics to {out_path}")
+        return 0 if report.overall_ok else 1
     if args.command == "launch":
         return _cmd_launch(args)
     if args.command == "app":
         return _cmd_app(args)
-    parser.error(f"Unknown command: {args.command}")
+    parser.error("Provide a subcommand ('launch' or 'app') or a diagnostic flag (--version, --selftest, --diagnostics, --smoke)")
     return 2
 
 

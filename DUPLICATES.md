@@ -1,0 +1,17 @@
+# JoeFi$h 2.0 — Overlapping Components & Duplicates Audit
+
+No file is deleted blindly; every overlap between Architecture A (authoritative) and Architecture B (`joefish/`) is classified below by behavioral equivalence and runtime ownership.
+
+| Concern | Architecture A (Authoritative Root) | Architecture B (`joefish/`) | Relationship | Action Taken |
+| --- | --- | --- | --- | --- |
+| Desktop UI | `harness/app_gui.py` (native Tkinter overlay bar, offline) | `joefish/src/app.py` + `panel.py` + `ui/` (FastAPI localhost web UI) | Distinct architectures (native desktop vs browser dashboard) | **Keep A as authoritative**; preserve B untouched. |
+| Control Loop | `harness/live_loop.py` + `harness/pipeline.py` | `joefish/src/engine.py` + `joefish/src/run.py` | Distinct runtime loops & capture models | Keep A; preserve B. |
+| Budget / Bankroll | `budget/policy.py` (`BudgetPolicyEngine`, discrete turret steps, trailing floor) | `joefish/src/budget.py` (proportional ladder) | Different staking algorithms | Keep A; preserve B. |
+| Statistical Regime / Learning | `policy/cusum.py`, `policy/preplay_cusum.py`, `policy/adaptive_controller.py`, `policy/rl_policy.py` (optional ONNX) | `joefish/src/learn.py` (NumPy online logistic + Beta-Bernoulli Thompson), `joefish/src/brain.py` | Different statistical models | Keep A; validate & harden statistics cleanly. |
+| Vision / Entity Detection | `vision/live_vision.py`, `vision/entity_detector.py` (Kalman + optional ONNX), `vision/neural_onnx.py` | `joefish/src/detect.py`, `joefish/src/onfield.py` (OpenCV + Tesseract) | Pure NumPy vs OpenCV/Tesseract | Keep A (zero binary deps); preserve B. |
+| Balance OCR Verification | `vision/balance_reader.py` + `vision/template_calibrator.py` (Tier-1 floor `>=0.86`, margin `>=0.05`, abstain decimals) | `joefish/src/readverify.py` + `prep.py` (dual causal decoders + Tesseract) | Both fail-closed, incompatible APIs | Keep A; preserve B. |
+| Historical Persistence | `telemetry/history_store.py` (SQLite WAL `cusum_history` + `session_outcomes`), `telemetry/journal.py` (SQLite WAL `events` + `shots` + `balance_reads`) | `joefish/src/ledger.py` + `joefish/src/returns.py` (JSONL `returns.jsonl`) | SQLite WAL vs JSONL | Keep A's SQLite WAL; add integrity checks, backups, and wager-weighted statistical reporting; fix critical bugs found in `joefish/src/returns.py`. |
+| Configuration | `config/joefish_v2.json` + 4 catalog/template JSONs + `config/profiles.py` | `joefish/config.yaml` + `tables/` + `profiles/` + `values/` | Incompatible formats | Add authoritative `config/registry.py` for A; document B's YAML separately. |
+| Offline Simulation & Replay | `tools/replay_harness.py` + `tools/sim_1000_real_tables.py` | `joefish/src/simulate.py` | Deterministic 30 FPS + seeded Model P/H vs unseeded script | Keep A; label all synthetic datasets explicitly as synthetic. |
+| Packaging & CI | `tools/joefish.spec`, `.github/workflows/build-windows.yml`, `Install_JoeFish_to_Desktop.bat` | `joefish/installer/joefish_agent.spec`, `JoeFish_Setup.iss`, `.github/workflows/build-joefish-installer.yml` | Two separate installers & GitHub Releases | Harden A's Windows CI + add Inno Setup + Portable + Diagnostics bundle; fix artifact storage quota bug. |
+| Reference Specs | None | `joefish/docs/spec/*.py` (7 files) | Earlier shorter reference specs for `joefish/src/*.py` | Documented as read-only reference specs (never edited as prod code). |
