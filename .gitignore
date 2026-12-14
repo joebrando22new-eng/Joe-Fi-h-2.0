@@ -25,6 +25,11 @@ config/boxes.json
 config/learned_params.json
 *.tmp
 
+# Environment secrets
+.env
+.env.*
+!.env.example
+
 # OS artifacts
 .DS_Store
 Thumbs.db
