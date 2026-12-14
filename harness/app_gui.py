@@ -1639,6 +1639,10 @@ def main(config_path: str | Path = "config/joefish_v2.json", argv: list[str] | N
             run_smoke,
         )
 
+        def _safe_print(msg: str) -> None:
+            if sys.stdout is not None:
+                print(msg, flush=True)
+
         export_path: str | None = None
         if "--export-diagnostics" in cli_args:
             idx = cli_args.index("--export-diagnostics")
@@ -1647,18 +1651,18 @@ def main(config_path: str | Path = "config/joefish_v2.json", argv: list[str] | N
 
         resolved_cfg = resolve_config_path(config_path)
         if "--version" in cli_args:
-            print(f"JoeFi$h {APP_VERSION} ({get_build_commit()})")
+            _safe_print(f"JoeFi$h {APP_VERSION} ({get_build_commit()})")
             return 0
         if "--smoke" in cli_args:
             ok, rep = run_smoke(config_path=resolved_cfg)
-            print(format_diagnostics_table(rep))
+            _safe_print(format_diagnostics_table(rep))
             if export_path:
                 export_sanitized_diagnostics(rep, export_path)
             return 0 if ok else 1
         if "--selftest" in cli_args:
             ok, checks = run_selftest(config_path=resolved_cfg)
             for item in checks:
-                print(f"[{item.status}] {item.name}: {item.detail}")
+                _safe_print(f"[{item.status}] {item.name}: {item.detail}")
             if export_path:
                 rep = run_diagnostics(config_path=resolved_cfg, execute_selftest=False)
                 export_sanitized_diagnostics(rep, export_path)
@@ -1666,10 +1670,10 @@ def main(config_path: str | Path = "config/joefish_v2.json", argv: list[str] | N
 
         rep = run_diagnostics(config_path=resolved_cfg, execute_selftest=False)
         if "--diagnostics" in cli_args:
-            print(format_diagnostics_table(rep))
+            _safe_print(format_diagnostics_table(rep))
         if export_path:
             out = export_sanitized_diagnostics(rep, export_path)
-            print(f"Exported sanitized diagnostics to {out}")
+            _safe_print(f"Exported sanitized diagnostics to {out}")
         return 0 if rep.overall_ok else 1
 
     enable_windows_dpi_awareness()

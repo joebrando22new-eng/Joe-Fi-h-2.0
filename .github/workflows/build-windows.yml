@@ -69,15 +69,23 @@ jobs:
         run: |
           $env:JOEFISH_BUILD_COMMIT = $env:GITHUB_SHA.Substring(0, 7)
           New-Item -ItemType Directory -Force -Path "dist\diag_bundle" | Out-Null
-          & "dist\JoeFish-2.0-Portable.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw "Portable --version failed ($LASTEXITCODE)" }
-          & "dist\JoeFish-2.0-Portable.exe" --selftest
-          if ($LASTEXITCODE -ne 0) { throw "Portable --selftest failed ($LASTEXITCODE)" }
-          & "dist\JoeFish-2.0-Portable.exe" --smoke --export-diagnostics "dist\diag_bundle\diagnostics_report.json"
-          if ($LASTEXITCODE -ne 0) { throw "Portable --smoke failed ($LASTEXITCODE)" }
-          if (-not (Test-Path "dist\diag_bundle\diagnostics_report.json")) {
-            throw "Expected sanitized diagnostics JSON was not exported"
+          $portable = (Resolve-Path "dist\JoeFish-2.0-Portable.exe").Path
+          $diagOut  = Join-Path (Resolve-Path "dist\diag_bundle").Path "diagnostics_report.json"
+
+          foreach ($step in @(
+            @{ Name = "--version";  Args = @("--version") },
+            @{ Name = "--selftest"; Args = @("--selftest") },
+            @{ Name = "--smoke";    Args = @("--smoke", "--export-diagnostics", $diagOut) }
+          )) {
+            $p = Start-Process -FilePath $portable -ArgumentList $step.Args -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) {
+              throw "Portable $($step.Name) failed with exit code $($p.ExitCode)"
+            }
           }
+          if (-not (Test-Path $diagOut)) {
+            throw "Expected sanitized diagnostics JSON was not exported at $diagOut"
+          }
+          Write-Host "Portable smoke tests passed; exported $diagOut"
 
       - name: Build & Smoke-test Windows Setup Installer (Inno Setup 6)
         run: |
@@ -91,13 +99,19 @@ jobs:
           }
           # Silent install smoke test into isolated temp directory
           $smokeDir = Join-Path $env:RUNNER_TEMP "joefish2-install-smoke"
-          Start-Process -FilePath "dist\JoeFish-2.0-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$smokeDir" -Wait
+          $instProc = Start-Process -FilePath "dist\JoeFish-2.0-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$smokeDir" -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) {
+            throw "Silent installer exited with $($instProc.ExitCode)"
+          }
           $installedExe = Join-Path $smokeDir "JoeFish.exe"
           if (-not (Test-Path $installedExe)) {
             throw "Silent installer did not produce $installedExe"
           }
-          & $installedExe --smoke
-          if ($LASTEXITCODE -ne 0) { throw "Installed JoeFish.exe --smoke failed ($LASTEXITCODE)" }
+          $smokeProc = Start-Process -FilePath $installedExe -ArgumentList "--smoke" -Wait -PassThru -NoNewWindow
+          if ($smokeProc.ExitCode -ne 0) {
+            throw "Installed JoeFish.exe --smoke failed with exit code $($smokeProc.ExitCode)"
+          }
+          Write-Host "Silent installer smoke test passed ($installedExe)"
 
       - name: Generate BUILD_REPORT.md, Diagnostics ZIP, and SHA256SUMS.txt
         run: |
