@@ -78,6 +78,7 @@ jobs:
           $sums | Set-Content -Encoding ascii "dist\SHA256SUMS.txt"
 
       - name: Upload Windows Installer & Standalone EXE artifacts
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: JoeFish-Agent-Windows-Installer
@@ -85,7 +86,7 @@ jobs:
             joefish/dist/JoeFish-Setup-x64.exe
             joefish/dist/JoeFish-Agent.exe
             joefish/dist/SHA256SUMS.txt
-          retention-days: 30
+          retention-days: 5
 
       - name: Publish direct-download GitHub Release
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/joefish-v')
