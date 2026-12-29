@@ -40,6 +40,8 @@ include = [
     "harness*",
     "config*",
     "tools*",
+    "engine*",
+    "agent*",
 ]
 exclude = ["tests*"]
 

@@ -34,7 +34,7 @@ jobs:
           python -m pip check
 
       - name: Compile-check all Python packages
-        run: python -m compileall -q budget capture config harness input policy predict safety telemetry vision tools
+        run: python -m compileall -q budget capture config harness input policy predict safety telemetry vision tools engine agent run.py
 
       - name: Run Root pytest suite with JUnit XML
         run: python -m pytest tests -v --junitxml=root-tests.xml

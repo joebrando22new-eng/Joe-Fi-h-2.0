@@ -65,6 +65,29 @@ jobs:
           }
           Copy-Item -Force "dist\JoeFish.exe" "dist\JoeFish-2.0-Portable.exe"
 
+      - name: Build Golden Toad rules CLI (run.exe) via PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm tools/run.spec
+          if (-not (Test-Path "dist\run.exe")) {
+            throw "Expected dist\run.exe was not produced!"
+          }
+
+      - name: Smoke-test rules CLI (run.exe --selftest and fail-closed verdict gate)
+        run: |
+          $runExe = (Resolve-Path "dist\run.exe").Path
+          $work = Join-Path $env:RUNNER_TEMP "joefish-run-exe-smoke"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Remove-Item (Join-Path $work "platform-report.json") -Force -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $runExe -ArgumentList "--selftest" -WorkingDirectory $work -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) {
+            throw "run.exe --selftest failed with exit code $($p.ExitCode)"
+          }
+          $g = Start-Process -FilePath $runExe -ArgumentList "--sim" -WorkingDirectory $work -PassThru -Wait -NoNewWindow
+          if ($g.ExitCode -eq 0) {
+            throw "run.exe --sim unexpectedly ran without platform-report.json"
+          }
+          Write-Host "run.exe selftest passed and verdict gate refused unverified --sim"
+
       - name: Smoke-test Portable executable (--version, --selftest, --smoke)
         run: |
           $env:JOEFISH_BUILD_COMMIT = $env:GITHUB_SHA.Substring(0, 7)
@@ -111,7 +134,17 @@ jobs:
           if ($smokeProc.ExitCode -ne 0) {
             throw "Installed JoeFish.exe --smoke failed with exit code $($smokeProc.ExitCode)"
           }
-          Write-Host "Silent installer smoke test passed ($installedExe)"
+          $installedRun = Join-Path $smokeDir "run.exe"
+          if (-not (Test-Path $installedRun)) {
+            throw "Silent installer did not produce $installedRun"
+          }
+          $runWork = Join-Path $env:RUNNER_TEMP "joefish-installed-run-smoke"
+          New-Item -ItemType Directory -Force -Path $runWork | Out-Null
+          $runProc = Start-Process -FilePath $installedRun -ArgumentList "--selftest" -WorkingDirectory $runWork -PassThru -Wait -NoNewWindow
+          if ($runProc.ExitCode -ne 0) {
+            throw "Installed run.exe --selftest failed with exit code $($runProc.ExitCode)"
+          }
+          Write-Host "Silent installer smoke test passed ($installedExe and $installedRun)"
 
       - name: Generate BUILD_REPORT.md, Diagnostics ZIP, and SHA256SUMS.txt
         run: |
@@ -119,7 +152,8 @@ jobs:
           $targets = @(
             "JoeFish-2.0-Setup.exe",
             "JoeFish-2.0-Portable.exe",
-            "JoeFish.exe"
+            "JoeFish.exe",
+            "run.exe"
           )
           $rows = @()
           foreach ($name in $targets) {
@@ -134,7 +168,8 @@ jobs:
             "- **Commit:** ``$shaShort`` (``$($env:GITHUB_SHA)``)"
             "- **Ref:** ``$($env:GITHUB_REF)``"
             "- **Portable Smoke Test:** PASSED (`--version`, `--selftest`, `--smoke`)"
-            "- **Silent Installer Smoke Test:** PASSED (`JoeFish-2.0-Setup.exe` -> installed `JoeFish.exe --smoke`)"
+            "- **Rules CLI Smoke Test:** PASSED (`run.exe --selftest` and fail-closed `--sim` verdict gate)"
+            "- **Silent Installer Smoke Test:** PASSED (`JoeFish-2.0-Setup.exe` -> installed `JoeFish.exe --smoke` + `run.exe --selftest`)"
             ""
             "| Artifact | Size | SHA-256 |"
             "| --- | ---: | --- |"
@@ -148,6 +183,7 @@ jobs:
             "JoeFish-2.0-Setup.exe",
             "JoeFish-2.0-Portable.exe",
             "JoeFish.exe",
+            "run.exe",
             "JoeFish-2.0-Diagnostics.zip",
             "BUILD_REPORT.md",
             "TEST_REPORT.md"
@@ -167,6 +203,7 @@ jobs:
           path: |
             dist/JoeFish-2.0-Setup.exe
             dist/JoeFish-2.0-Portable.exe
+            dist/run.exe
             dist/JoeFish-2.0-Diagnostics.zip
             dist/SHA256SUMS.txt
             dist/BUILD_REPORT.md
@@ -180,11 +217,12 @@ jobs:
         run: |
           $tag = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME } else { "latest-windows" }
           $shaShort = $env:GITHUB_SHA.Substring(0, 7)
-          $notes = "Automated Windows x64 release of JoeFi`$h 2.0 from commit ``$shaShort``.`n`n- **JoeFish-2.0-Setup.exe**: Windows installer wizard (offline startup, Start Menu + Diagnostics shortcut).`n- **JoeFish-2.0-Portable.exe** / **JoeFish.exe**: Standalone single-file executable.`n- **JoeFish-2.0-Diagnostics.zip**: Sanitized diagnostics report, build report, and test report."
+          $notes = "Automated Windows x64 release of JoeFi`$h 2.0 from commit ``$shaShort``.`n`n- **JoeFish-2.0-Setup.exe**: Windows installer wizard (offline startup, Start Menu + Diagnostics shortcut; bundles ``run.exe`` rules CLI).`n- **JoeFish-2.0-Portable.exe** / **JoeFish.exe**: Standalone single-file executable.`n- **run.exe**: Standalone Golden Toad rules CLI (`--selftest`, verdict-gated `--sim`).`n- **JoeFish-2.0-Diagnostics.zip**: Sanitized diagnostics report, build report, and test report."
           $assets = @(
             "dist/JoeFish-2.0-Setup.exe",
             "dist/JoeFish-2.0-Portable.exe",
             "dist/JoeFish.exe",
+            "dist/run.exe",
             "dist/JoeFish-2.0-Diagnostics.zip",
             "dist/SHA256SUMS.txt",
             "dist/BUILD_REPORT.md",

@@ -18,7 +18,8 @@ Every executable entry point, GUI, desktop installer, and GitHub Actions workflo
 
 | Build Definition | Target Architecture | Entry Script | Output Artifact | Notes |
 | --- | --- | --- | --- | --- |
-| `tools/joefish.spec` | **A (Authoritative)** | `harness/app_gui.py` | `dist/JoeFish.exe` (~24.4 MB, single-file `EXE` with no `COLLECT`) | Bundles `config/*.json`; follows `ANTIGRAVITY_RULES.md` (`console=False`, `sys._MEIPASS`). |
+| `tools/joefish.spec` | **A (Authoritative)** | `harness/app_gui.py` | `dist/JoeFish.exe` (~25.6 MB, single-file `EXE` with no `COLLECT`) | Bundles `config/*.json` plus `engine/` and `agent/` hidden imports; follows `ANTIGRAVITY_RULES.md` (`console=False`, `sys._MEIPASS`). |
+| `tools/run.spec` | **A (Authoritative) / Golden Toad rules CLI** | `run.py` | `dist/run.exe` (single-file `EXE` with no `COLLECT`, `console=True`) | Golden Toad EV/pattern rules CLI (`--selftest`, verdict-gated `--sim`); bundled next to `JoeFish.exe` in `tools/JoeFish_2_0_Setup.iss` (`JoeFish-2.0-Setup.exe`). |
 | `Install_JoeFish_to_Desktop.bat` + `tools/install_to_desktop.ps1` | **A (Authoritative)** | Compiles `tools/joefish.spec` | Copies `dist/JoeFish.exe` to Desktop | Local one-click Windows build script. |
 | `joefish/installer/joefish_agent.spec` | **B (Nested Agent)** | `joefish/src/app.py` | `joefish/dist/JoeFish-Agent.exe` (~131 MB) | Bundles `ui/`, `profiles/`, `tables/`, `digits/`, `values/`, Playwright data; `console=True`. |
 | `joefish/installer/JoeFish_Setup.iss` | **B (Nested Agent)** | Wraps `JoeFish-Agent.exe` | `joefish/dist/JoeFish-Setup-x64.exe` (~131.5 MB) | Inno Setup 6 wizard; optional post-install Tesseract + Playwright Chromium tasks. |

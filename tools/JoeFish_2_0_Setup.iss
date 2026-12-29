@@ -34,6 +34,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\run.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\config\*.json"; DestDir: "{app}\config"; Flags: ignoreversion onlyifdoesntexist
 Source: "..\ARCHITECTURE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\STATISTICAL_VALIDATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
