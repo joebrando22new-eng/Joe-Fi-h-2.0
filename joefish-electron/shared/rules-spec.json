@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "dmgCut": 0.75,
+  "bossBudgetMult": 3.0,
+  "classes": {
+    "min": { "odds": [1.1, 2.6], "rtp": 0.78 },
+    "mid": { "odds": [3.0, 7.0], "rtp": 0.74 },
+    "big": { "odds": [9.0, 22.0], "rtp": 0.68 },
+    "dragon": { "odds": [150.0, 200.0], "rtp": 0.55 },
+    "toad": { "odds": [300.0, 300.0], "rtp": 0.42 }
+  },
+  "lullWindow": 100,
+  "lullMinKills": 2,
+  "depletionFish": 5,
+  "overkillShooters": 2,
+  "convergeSeats": 3,
+  "convergeWindow": 5,
+  "convergeRadius": 60,
+  "outcomeHorizon": 40,
+  "ttl": {
+    "lull": 30,
+    "depletion": 20,
+    "overkill": 10,
+    "converge": 15,
+    "refill": 25,
+    "cluster": 15,
+    "downgrade": 120,
+    "rebuy": 120
+  },
+  "weapons": {
+    "STANDARD": { "id": "STANDARD", "name": null, "mult": 1.0, "count": 1, "cooldown": 0 },
+    "LASER": { "id": "LASER", "name": "LASER", "mult": 2.5, "count": 1, "cooldown": 12 },
+    "CHAIN_LIGHTNING": { "id": "CHAIN_LIGHTNING", "name": "CHAIN_LIGHTNING", "mult": 2.0, "count": 3, "cooldown": 20 },
+    "FREEZE_BOMB": { "id": "FREEZE_BOMB", "name": "FREEZE_BOMB", "mult": 3.0, "count": 1, "cooldown": 24 },
+    "DRILL": { "id": "DRILL", "name": "DRILL", "mult": 2.0, "count": 1, "cooldown": 12 }
+  }
+}

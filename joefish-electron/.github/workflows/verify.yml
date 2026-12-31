@@ -1,0 +1,53 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Nightly clean-room build + verify (03:17 UTC)
+    - cron: "17 3 * * *"
+
+jobs:
+  verify-build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python build deps
+        run: pip install -r engine-daemon/requirements.txt
+
+      - name: Install JS deps (cleanroom)
+        run: npm ci
+
+      - name: Verify (syntax, drift, unit, parity, pytest, e2e, chaos)
+        run: npm run verify
+
+      - name: Build release (engine + Electron + NSIS)
+        run: npm run build:release
+
+      - name: Smoke packaged build
+        shell: pwsh
+        run: |
+          node tools/verify/smoke_cdp.js "$PWD/out/win-unpacked/JoeFish.exe" 9451 "$env:RUNNER_TEMP/joefish-smoke-ud"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: joefish-2.0.3
+          path: |
+            release/JoeFish-2.0.3-Setup-x64.exe
+            release/build-manifest.json
+            release/SHA256SUMS.txt
+            release/sbom.cyclonedx.json
+            release/update.json

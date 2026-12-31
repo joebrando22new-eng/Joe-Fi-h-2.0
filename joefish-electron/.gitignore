@@ -1,0 +1,24 @@
+node_modules/
+out/
+release/
+tools/verify/out/
+engine-daemon/build/
+engine-daemon/dist/
+__pycache__/
+*.pyc
+*.log
+debug.log
+pattern-log*.jsonl
+*.tmp
+
+# Local-only trees (never committed)
+backup-2.0.2/
+staging/
+resources-bin/engine/
+
+# Re-include shipped app assets that the parent repo's blanket
+# build/ and dist/ ignores would otherwise swallow.
+!app/build/
+!app/build/icon.png
+!app/dist/
+!app/dist/**

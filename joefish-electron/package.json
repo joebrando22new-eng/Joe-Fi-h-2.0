@@ -1,0 +1,63 @@
+{
+  "name": "joefish-electron",
+  "version": "2.0.3",
+  "description": "JoeFish 2.0 - Unified Single-Bot Fish Table Command & Win32 Input Controller",
+  "author": "JoeFish Systems",
+  "private": true,
+  "main": "app/electron/main.cjs",
+  "scripts": {
+    "build:engine": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build/build_engine.ps1",
+    "build:dir": "electron-builder --win --dir --x64",
+    "build:release": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build/build_release.ps1",
+    "patch:renderer": "python tools/patch/patch_renderer.py",
+    "smoke": "node tools/verify/smoke_cdp.js",
+    "verify": "node tools/verify/run_all.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@electron/asar": "^4.3.4",
+    "@electron/fuses": "^1.8.0",
+    "7zip-bin": "^5.2.0",
+    "axe-core": "^4.14.1",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.joefish.tactical",
+    "productName": "JoeFish 2.0",
+    "executableName": "JoeFish",
+    "electronVersion": "45.8.2",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "app": "app",
+      "output": "out",
+      "buildResources": "build-resources"
+    },
+    "asar": true,
+    "npmRebuild": false,
+    "files": [
+      "**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources-bin/joefish-win32-bridge.exe",
+        "to": "bin/joefish-win32-bridge.exe"
+      },
+      {
+        "from": "resources-bin/engine",
+        "to": "bin/engine"
+      },
+      {
+        "from": "resources-bin/run.exe",
+        "to": "bin/run.exe"
+      }
+    ],
+    "win": {
+      "target": [],
+      "executableName": "JoeFish",
+      "icon": "app/build/icon.png",
+      "signAndEditExecutable": false
+    }
+  }
+}
